@@ -1,31 +1,40 @@
-"""Mesh <-> numpy buffers, and the actual calls into the compiled
-meshoptimizer library (native_build._native_lib). Reads native_build's
-mutable state through the module (native_build.X), never via 'from
-native_build import X', since that would freeze in whatever value X had at
-import time - before try_load_native() has actually set it.
-"""
-
 import bmesh
-import bpy
-import ctypes
+
+
+import contextlib
+
+
 import hashlib
+
+
+import bpy
+
+
+import ctypes
+
+
 import math
+
+
 import traceback
+
+
 import numpy as np
 
+
+from types import SimpleNamespace
+
+
 from . import native_build
+
+
+from . import msfs_data
+
+
+from . import sharp_loops
+
+
 from .native_build import c_float_p, c_uint_p, c_ubyte_p
-
-
-# Temporary vertex group used to feed the importance mask to Blender's
-# Decimate (Finish with Decimate); always removed again after the modifier.
-DECIMATE_IMPORTANCE_GROUP = "SF_DecimateImportance"
-
-
-class SimplifyEmpty(Exception):
-    """The simplifier returned no triangles at all. Prune deletes whole
-    disconnected components once the error budget covers them, so a large
-    Target Error can take the last one with it."""
 
 
 def get_evaluated_mesh(context, obj):
@@ -36,9 +45,9 @@ def get_evaluated_mesh(context, obj):
 
 
 def mesh_fingerprint(me):
-    """Hash of what both source scans read: positions, triangles, UV names and
-    values. A modifier that moves vertices or writes UVs keeps every count, so
-    counts alone let a scan of one mesh answer for another."""
+    """Hash of what both scans read: positions, triangles, UV names and values.
+    A modifier that moves vertices or writes UVs keeps every count, so counts
+    alone let a scan of one mesh answer for another."""
     me.calc_loop_triangles()
     h = hashlib.blake2b(digest_size=16)
     pos = np.empty(len(me.vertices) * 3, dtype=np.float32)
@@ -66,47 +75,50 @@ def mesh_to_position_buffers(me):
     return positions, indices
 
 
-def drop_duplicate_faces(positions, indices, keep=None):
-    """Keep one triangle per set of three positions. Coincident copies merge in
-    meshopt's position remap into >2 wedges, which classifyVertices locks, so
-    neither copy collapses. Returns (indices, dropped). Grouping is on
-    coordinates, not indices: the copies are separate vertices.
-    keep is find_coincident_faces()'s mask over the same triangles - reusing it
-    skips the unique, which is the whole cost here."""
-    tri = np.asarray(indices, dtype=np.uint32).reshape(-1, 3)
-    if len(tri) == 0:
-        return indices, 0
-    if keep is not None and len(keep) == len(tri):
-        dropped = int(len(tri) - keep.sum())
-        if not dropped:
-            return indices, 0
-        return tri[keep].reshape(-1).astype(np.uint32), dropped
-    pos_id = _position_ids(np.array(positions, dtype=np.float32, copy=True))
-    first = np.unique(_triangle_keys(pos_id, tri.ravel()), return_index=True)[1]
-    if len(first) == len(tri):
-        return indices, 0
-    keep = np.zeros(len(tri), dtype=bool)
-    keep[first] = True
-    return tri[keep].reshape(-1).astype(np.uint32), int(len(tri) - len(first))
+def dominant_material_per_vertex(me, *, with_boundaries=False):
+    """Material index per source vertex: the one most of the triangles
+    touching that vertex use. The position-only path has no per-corner
+    attributes to carry material IDs in, but meshopt only ever collapses onto
+    vertices that already exist, so every surviving vertex maps back to one
+    here and can be asked what it was. Returns None on a single-material mesh,
+    where there is nothing to rebuild. with_boundaries also returns the
+    vertices touching multiple materials, before that majority vote.
+    Counted through a sort rather than a (vertex x material) matrix: the
+    matrix is the obvious version and costs hundreds of MB on a scan."""
+    me.calc_loop_triangles()
+    n_mat = len(me.materials)
+    if n_mat < 2:
+        return (None, None) if with_boundaries else None
+    poly_mat = np.zeros(len(me.polygons), dtype=np.int32)
+    me.polygons.foreach_get("material_index", poly_mat)
+    # An index past the last slot (slots removed by script, imports) would
+    # carry into the next vertex in the packed key. Blender draws it with
+    # the last slot, and so does build_object_from_buffers.
+    np.minimum(poly_mat, n_mat - 1, out=poly_mat)
+    tri_poly = np.empty(len(me.loop_triangles), dtype=np.int32)
+    me.loop_triangles.foreach_get("polygon_index", tri_poly)
+    tri_vert = np.empty(len(me.loop_triangles) * 3, dtype=np.int32)
+    me.loop_triangles.foreach_get("vertices", tri_vert)
 
+    pair = tri_vert.astype(np.int64) * n_mat + np.repeat(poly_mat[tri_poly], 3)
+    uniq, counts = np.unique(pair, return_counts=True)
+    verts, mats = uniq // n_mat, (uniq % n_mat).astype(np.int32)
+    if not len(verts):
+        out = np.zeros(len(me.vertices), dtype=np.int32)
+        return (out, None) if with_boundaries else out
+    if with_boundaries:
+        seams = verts[1:][verts[1:] == verts[:-1]]
+    # Sorted by vertex, then by count ascending, so the last row of each
+    # vertex's run is its most-used material. One packed key, stable: ties keep
+    # the higher material last, as lexsort did; 0.56 -> 0.07 s at 3M vertices.
+    order = np.argsort(verts * (int(counts.max()) + 1) + counts, kind='stable')
+    verts, mats = verts[order], mats[order]
+    last = np.ones(len(verts), dtype=bool)
+    np.not_equal(verts[1:], verts[:-1], out=last[:-1])
 
-def read_vertex_group_weights(obj, me, group_name):
-    """Per-vertex weights of a named vertex group as a 0-1 array (1 =
-    important), or None if the group doesn't exist. Vertex groups live on the
-    object while the weights live in the mesh, so both must come from the
-    same evaluated pair. There is no foreach_get for deform weights, hence
-    the explicit loop - it is cheaper than the per-loop pass this feeds."""
-    group = obj.vertex_groups.get(group_name) if group_name else None
-    if group is None:
-        return None
-    index = group.index
-    weights = np.zeros(len(me.vertices), dtype=np.float32)
-    for i, vert in enumerate(me.vertices):
-        for g in vert.groups:
-            if g.group == index:
-                weights[i] = g.weight
-                break
-    return weights
+    out = np.zeros(len(me.vertices), dtype=np.int32)
+    out[verts[last]] = mats[last]
+    return (out, seams) if with_boundaries else out
 
 
 def _position_ids(co):
@@ -154,6 +166,38 @@ def _triangle_keys(pos_id, tri_vert):
     n_pos = np.int64(len(pos_id))
     pair = np.unique(tri[:, 0] * n_pos + tri[:, 1], return_inverse=True)[1].ravel()
     return pair.astype(np.int64) * n_pos + tri[:, 2]
+
+
+def _area_share(positions, indices, mask):
+    """Share of the surface the masked triangles cover."""
+    p = np.asarray(positions, dtype=np.float64)
+    t = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+    area = np.linalg.norm(np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]]), axis=1)
+    total = float(area.sum())
+    return float(area[mask].sum()) / total if total > 0.0 else 0.0
+
+
+def _folded_mask(positions, indices):
+    """Per triangle: is it one of a folded pair (folded_triangles)."""
+    tri = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+    if len(tri) < 2:
+        return np.zeros(len(tri), dtype=bool)
+    pid = _position_ids(np.array(positions, dtype=np.float32, copy=True))
+    p = pid[tri]
+    whole = (p[:, 0] != p[:, 1]) & (p[:, 1] != p[:, 2]) & (p[:, 0] != p[:, 2])
+    key = _triangle_keys(pid, tri.ravel())
+    back = _winding_bits(p)
+    both = np.intersect1d(key[whole & back], key[whole & ~back])
+    return whole & np.isin(key, both)
+
+
+def _winding_bits(p):
+    """Winding as one bit per row of position ids: rotate the lowest position
+    first, then the two windings of one triangle differ in which of the
+    others comes next."""
+    first = np.argmin(p, axis=1)
+    turn = np.take_along_axis(p, (first[:, None] + np.arange(3)) % 3, axis=1)
+    return turn[:, 1] > turn[:, 2]
 
 
 def find_coincident_faces(me):
@@ -205,10 +249,9 @@ def find_coincident_faces(me):
     }
 
 
-# Measured: a never-unwrapped layer sits at 50-98% depending on polygon type
-# (n-gon caps and boxes at the low end), every real unwrap tested at 0-13%.
 UNWRAPPED_UV_LOCKED = 0.5
-UNWRAPPED_UV_VALUES = 64
+
+
 
 
 def _uv_wedges_per_vertex(loop_vert, q_uv, n_vert):
@@ -237,55 +280,183 @@ def _uv_wedges_per_vertex(loop_vert, q_uv, n_vert):
     return np.unique(wedge % n_vert, return_counts=True)[1]
 
 
-def find_unwrapped_uv_layers(me, layers=None, threshold=UNWRAPPED_UV_LOCKED):
-    """Share of vertices carrying 3+ UVs, per layer: that is Kind_Locked, and
-    nothing collapses at any ratio. Returns [{index, name, locked, default}]
-    over threshold, index into `layers` (me.uv_layers when None).
-    `default` marks the never-unwrapped layer specifically - Blender fills a
-    new one with the unit square on every face, so the values span exactly
-    0..1 and number at most one per face corner. Only those are safe to drop:
-    a per-face atlas locks the mesh just as hard but its coordinates mean
-    something, and so does a layout parked on a single texel."""
-    layers = list(me.uv_layers) if layers is None else list(layers)
-    n_loops = len(me.loops)
-    if not layers or n_loops == 0 or len(me.vertices) == 0:
-        return []
-    loop_vert = np.empty(n_loops, dtype=np.int64)
-    me.loops.foreach_get("vertex_index", loop_vert)
-    n_vert = np.int64(len(me.vertices))
-    found = []
-    for i, layer in enumerate(layers):
-        flat = np.empty(n_loops * 2, dtype=np.float32)
-        layer.uv.foreach_get("vector", flat)
-        # Same 1e-5 quantum the dedup key uses, so this counts the wedges the
-        # key would actually make. Clipped into int32 so the pair packs into one
-        # uint64 exactly - only UVs past ~21474 units merge, and merging can
-        # only under-report a layer, never flag a good one.
-        q = np.clip(np.rint(flat.reshape(-1, 2).astype(np.float64) * 1e5),
-                    -2 ** 31, 2 ** 31 - 1).astype(np.int32).view(np.uint32)
-        per_vert = _uv_wedges_per_vertex(loop_vert, q, n_vert)
-        locked = float((per_vert >= 3).mean()) if len(per_vert) else 0.0
-        if locked < threshold:
-            continue
-        uv = flat.reshape(-1, 2)
-        span = np.abs(uv.min(axis=0)) + np.abs(uv.max(axis=0) - 1.0)
-        # Only reached by a layer already over the threshold, so the count of
-        # distinct UVs is paid on those and not on every layer of every mesh.
-        key = (q[:, 0].astype(np.uint64) << np.uint64(32)) | q[:, 1].astype(np.uint64)
-        default = bool(len(np.unique(key)) <= UNWRAPPED_UV_VALUES
-                       and (span < 1e-4).all())
-        found.append({"index": i, "name": layer.name, "locked": locked,
-                      "default": default})
-    return found
+def drop_duplicate_faces(positions, indices, keep=None, same_winding=False):
+    """Keep one triangle per set of three positions. Coincident copies merge in
+    meshopt's position remap into >2 wedges, which classifyVertices locks, so
+    neither copy collapses. Returns (indices, dropped). Grouping is on
+    coordinates, not indices: the copies are separate vertices.
+    keep is find_coincident_faces()'s mask over the same triangles - reusing it
+    skips the unique, which is the whole cost here.
+    same_winding: a back-to-back pair is not a copy and stays."""
+    tri = np.asarray(indices, dtype=np.uint32).reshape(-1, 3)
+    if len(tri) == 0:
+        return indices, 0
+    if keep is not None and len(keep) == len(tri):
+        dropped = int(len(tri) - keep.sum())
+        if not dropped:
+            return indices, 0
+        return tri[keep].reshape(-1).astype(np.uint32), dropped
+    pos_id = _position_ids(np.array(positions, dtype=np.float32, copy=True))
+    key = _triangle_keys(pos_id, tri.ravel())
+    if same_winding:
+        # Renumbered first: key * 2 could leave int64 at the vertex limit.
+        key = np.unique(key, return_inverse=True)[1].ravel() * 2
+        key += _winding_bits(pos_id[tri.astype(np.int64)])
+    first = np.unique(key, return_index=True)[1]
+    if len(first) == len(tri):
+        return indices, 0
+    keep = np.zeros(len(tri), dtype=bool)
+    keep[first] = True
+    return tri[keep].reshape(-1).astype(np.uint32), int(len(tri) - len(first))
+
+
+def drop_lod_copies(faces, corner_attr=None, mat_ids=None, pos_id=None):
+    """Triangles on the same three vertices, winding and material as an
+    earlier one. The collapse lays two layers of cards onto one (skinnedman
+    hair, lod_2 / lod_3: 13-14 pairs): drawn twice, junk UV on unwrap. A pair
+    of two materials is two surfaces, a back-to-back pair a folded wall -
+    both stay. mat_ids by corner_attr, majority of three as the build writes
+    it. pos_id: compare positions instead of vertices - unwelded buffers
+    (Merge by Distance off) keep a vertex per wedge, so the two layers share
+    no vertex; the dropped twin's vertices are then left loose for the
+    caller to clear. Returns (faces, corner_attr, dropped)."""
+    tri = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    if len(tri) < 2:
+        return faces, corner_attr, 0
+    ids = (np.arange(int(tri.max()) + 1, dtype=np.int64) if pos_id is None
+           else np.asarray(pos_id, dtype=np.int64))
+    key = _triangle_keys(ids, tri.ravel())
+    if len(np.unique(key)) == len(key):
+        return faces, corner_attr, 0
+    key = np.unique(key, return_inverse=True)[1].ravel() * 2 + _winding_bits(ids[tri])
+    if mat_ids is not None:
+        corners = tri if corner_attr is None else np.asarray(corner_attr).reshape(-1, 3)
+        m = np.asarray(mat_ids, dtype=np.int64)[corners]
+        face_mat = np.maximum(np.where(m[:, 1] == m[:, 2], m[:, 1], m[:, 0]), 0)
+        key = key * (int(face_mat.max()) + 1) + face_mat
+    first = np.unique(key, return_index=True)[1]
+    if len(first) == len(tri):
+        return faces, corner_attr, 0
+    keep = np.zeros(len(tri), dtype=bool)
+    keep[first] = True
+    faces = np.asarray(faces)
+    faces = faces.reshape(-1, 3)[keep].reshape((-1,) + faces.shape[1:])
+    if corner_attr is not None:
+        ca = np.asarray(corner_attr)
+        corner_attr = ca.reshape(-1, 3)[keep].reshape((-1,) + ca.shape[1:])
+    return faces, corner_attr, int(len(tri) - len(first))
+
+
+def read_all_vertex_weights(obj, me, only=None):
+    """Vertex groups as a flat CSR triple (starts, group, weight) indexed by
+    mesh vertex, plus the group names. `only` restricts it to named groups.
+    Deform weights have no foreach_get, so the loop is the only path - measured
+    0.62 us per vertex, whatever the group count. None when no group is asked
+    for; groups holding no weight still come back by name, so the LOD gets the
+    same list as the source."""
+    source = [g.name for g in obj.vertex_groups]
+    if only is None:
+        names = source
+        column = list(range(len(source)))
+    else:
+        wanted = set(only)
+        names, column = [], []
+        for name in source:
+            column.append(len(names) if name in wanted else -1)
+            if name in wanted:
+                names.append(name)
+    if not names:
+        return None
+    counts = np.zeros(len(me.vertices), dtype=np.int64)
+    idx = []
+    val = []
+    for i, vert in enumerate(me.vertices):
+        kept = 0
+        for g in vert.groups:
+            col = column[g.group]
+            if col < 0:
+                continue
+            idx.append(col)
+            val.append(g.weight)
+            kept += 1
+        counts[i] = kept
+    starts = np.zeros(len(counts) + 1, dtype=np.int64)
+    np.cumsum(counts, out=starts[1:])
+    return (names, starts, np.asarray(idx, dtype=np.int64),
+            np.asarray(val, dtype=np.float32))
+
+
+def column_from_weights(weights, name, n_verts):
+    """One group's per-vertex values pulled out of read_all_vertex_weights'
+    CSR, so the importance mask does not pay a second pass over the mesh. None
+    when that group is not in there. searchsorted with side='right' is what
+    survives a vertex holding no groups at all - starts repeats there."""
+    names, starts, g_idx, g_w = weights
+    if name not in names:
+        return None
+    rows = np.flatnonzero(g_idx == names.index(name))
+    out = np.zeros(n_verts, dtype=np.float32)
+    if len(rows):
+        out[np.searchsorted(starts, rows, side='right') - 1] = g_w[rows]
+    return out
+
+
+def apply_vertex_weights(obj, weights, src_vert):
+    """Rebuild the source's vertex groups on the LOD. src_vert says which
+    source vertex each LOD vertex is, so a binding is inherited whole and never
+    blended - meshopt collapses onto a vertex that already existed.
+    vertex_groups.add takes one weight per call, so the pairs are grouped by
+    (group, weight): a rigid bind costs one call per bone."""
+    names, starts, g_idx, g_w = weights
+    # Before any weight: a group found by name (modifiers, export scripts)
+    # must exist on the LOD even when none of its vertices survived or it had
+    # none to begin with.
+    groups = [obj.vertex_groups.new(name=n) for n in names]
+    src_vert = np.asarray(src_vert, dtype=np.int64)
+    lens = starts[src_vert + 1] - starts[src_vert]
+    total = int(lens.sum())
+    if total == 0:
+        return 0
+    # Ragged gather: one row per (LOD vertex, group) pair.
+    ramp = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(lens) - lens, lens)
+    flat = np.repeat(starts[src_vert], lens) + ramp
+    pair_vert = np.repeat(np.arange(len(src_vert), dtype=np.int64), lens)
+    pair_group = g_idx[flat]
+    pair_w = g_w[flat]
+
+    # One packed uint64 rather than a lexsort: weights are 0..1, so the float32
+    # bit pattern orders and compares like the value.
+    key = ((pair_group.astype(np.uint64) << np.uint64(32))
+           | pair_w.view(np.uint32).astype(np.uint64))
+    order = np.argsort(key, kind='stable')
+    key, pair_vert = key[order], pair_vert[order]
+    pair_group, pair_w = pair_group[order], pair_w[order]
+    cut = np.flatnonzero(np.concatenate(
+        ([True], key[1:] != key[:-1], [True])))
+
+    for a, b in zip(cut[:-1], cut[1:]):
+        groups[pair_group[a]].add(pair_vert[a:b].tolist(), float(pair_w[a]),
+                                  'REPLACE')
+    return total
+
+
+def object_is_skinned(obj):
+    """Vertex groups plus something that deforms by them: an Armature modifier
+    holding a rig, or armature parenting. Groups alone are not skinning - masks,
+    modifier influence, Decimate factors and our own importance group are all
+    vertex groups."""
+    if obj is None or not obj.vertex_groups:
+        return False
+    if obj.parent is not None and obj.parent_type == 'ARMATURE':
+        return True
+    return any(mod.type == 'ARMATURE' and mod.object is not None
+               for mod in obj.modifiers)
 
 
 def _lum(rgba):
-    """Luminance of an (N, 4) RGBA block.
-
-    Accumulated in float64 and rounded once, like the per-element version
-    this replaces: in float32 the last bit differs on a few vertices, and the
-    importance mask is a cost weight, so that decides ties inside
-    meshoptimizer and moves the result by a triangle or two."""
+    """Luminance of an (N, 4) RGBA block. float64 accumulation: in float32 the
+    last bit differs on some vertices, and the importance mask feeds a cost
+    weight, so that decides ties and moves the result by a triangle or two."""
     return (0.2126 * rgba[:, 0].astype(np.float64)
             + 0.7152 * rgba[:, 1].astype(np.float64)
             + 0.0722 * rgba[:, 2].astype(np.float64))
@@ -299,21 +470,21 @@ def _read_color_layer(layer):
     return buf.reshape(-1, 4)
 
 
+def _sum_rows(index, rows, n):
+    """np.add.at(np.zeros((n, k)), index, rows) by one bincount per column:
+    the same additions in the same order; add.at is slow on numpy 1.24."""
+    return np.stack([np.bincount(index, rows[:, k], minlength=n)
+                     for k in range(rows.shape[1])], axis=1)
+
+
 def source_is_flat_shaded(me):
-    """True when every face is flat and there are no custom split normals.
-
-    On such a mesh a corner normal is just its own face normal, so keying the
-    dedup on it splits practically every corner into its own vertex - on a
-    22M-triangle scan, 66M vertices instead of 11M, which costs both the
-    buffer build and meshoptimizer itself several times over for information
-    the geometry already carries.
-
-    Attributes are matched while iterating rather than by name lookup, for the
-    reason spelled out in deselect_mesh_elements."""
+    """True when every face is flat and there are no custom split normals. A
+    corner normal is then its own face normal, so keying the dedup on it
+    splits nearly every corner into its own vertex for nothing. Attributes are
+    matched while iterating, never by name - see deselect_mesh_elements."""
     # has_custom_normals, never a 'custom_normal' entry in me.attributes: in
     # 4.2 they sit in a legacy layer and never show up there, so a name scan
-    # calls a flat mesh that carries them flat and drops them - a hard-surface
-    # model then arrives with no shading at all, silently.
+    # calls a flat mesh that carries them flat and drops them.
     if getattr(me, "has_custom_normals", False):
         return False
     sharp = None
@@ -327,9 +498,6 @@ def source_is_flat_shaded(me):
     return bool(flags.all())
 
 
-# Share of flat faces below which the repack is not worth running. It is a
-# whole-mesh rewrite (see repack_flat_custom_normals), so a mesh that is flat
-# only in places pays for all of it and gets nothing back.
 REPACK_FLAT_SHARE = 0.5
 
 
@@ -343,16 +511,6 @@ def repack_flat_custom_normals(me):
     on a flat-shaded scan, 1439312 keyed vertices against 254012 positions, and
     the LOD came back the size of the source. Reading the decoded normals and
     writing them back over a smooth base costs under 0.6 degrees anywhere.
-
-    Gated on the share of flat faces, not on "any face is flat":
-    normals_split_custom_set rewrites *every* corner of the mesh, so one stray
-    flat face used to buy the whole rewrite. Measured on a 12.1M-triangle scan
-    holding a single flat face, the call cost 12.58 s and changed nothing - the
-    same 36312387 corners collapsed to the same 6123285 vertices either way. A
-    genuinely flat source is 100% flat and clears the threshold by a mile, so
-    the split is not close; below it the LOD moves by at most 68 triangles in
-    3.03M, in both directions, the repacked normals having been part of the
-    dedup key to within 0.6 degrees.
 
     Only for the mesh from to_mesh(), which is a copy - never the user's own.
     Returns True when it changed anything."""
@@ -370,88 +528,79 @@ def repack_flat_custom_normals(me):
     return True
 
 
+DEDUP_MAX_KEY_BYTES = 256
+
+
 def _dedup_corners(key):
-    """Corners carrying an identical key collapse to one vertex. Returns the
-    new vertex id per corner, and per new vertex the corner it is read from.
-
-    meshopt_generateVertexRemap does the grouping in C when the library has
-    it, fed the same key as raw int64 bytes - no narrowing to int32, the
-    record only has to fit the header's 256-byte limit, and Blender's ceiling
-    of 8 UV maps makes it 21 columns, 168 bytes. The numpy fallback is a
-    lexsort over every column, which is the most expensive operation the
-    add-on runs on its own: 1.584 s against 0.099 s on a 505k-triangle scan.
-
-    Both paths number the vertices by first appearance, so the buffers come
-    out in the order the loop triangles reference them; np.diff checks it
-    rather than trusting it, because a library numbering them any other way
-    would silently reshuffle every buffer instead of failing."""
-    n_corners = len(key)
-    vertex_size = key.shape[1] * key.itemsize
-    fn = native_build.vertex_remap_fn() if vertex_size <= 256 else None
-    if fn is not None:
+    """Group identical key rows -> (row -> id, id -> lowest row), ids numbered
+    by first appearance so the buffers follow loop-triangle order.
+    meshopt_generateVertexRemap groups the key's bytes unnarrowed; the packed
+    numpy grouping is the fallback for a library without it (an own build from
+    before 1.3.9), and np.diff guards the numbering."""
+    n_rows = len(key)
+    fn = native_build.vertex_remap_fn()
+    if (fn is not None and n_rows
+            and key.shape[1] * key.itemsize <= DEDUP_MAX_KEY_BYTES):
         key = np.ascontiguousarray(key)
-        indices = np.empty(n_corners, dtype=np.uint32)
-        indices_ptr, indices = as_c_uint_p(indices)
-        n_unique = int(fn(indices_ptr, None, n_corners,
-                          key.ctypes.data_as(ctypes.c_void_p),
-                          n_corners, vertex_size))
-        # The lowest corner of each group, so anything outside the key - a
-        # color layer - is read from the corner both paths pick. Scattered
-        # back to front, where the last write for an id is the one that wins.
-        corners = np.arange(n_corners, dtype=np.int64)
-        first = np.empty(n_unique, dtype=np.int64)
-        first[indices[::-1]] = corners[::-1]
-        indices = indices.astype(np.int64, copy=False)
-    else:
-        # lexsort reads its keys last-to-first, so the reversed view makes
-        # column 0 the primary one; equal keys then sit next to each other.
-        order = np.lexsort(key.T[::-1])
-        sorted_key = key[order]
-        new_group = np.ones(n_corners, dtype=bool)
-        np.any(sorted_key[1:] != sorted_key[:-1], axis=1, out=new_group[1:])
-        indices = np.empty(n_corners, dtype=np.int64)
-        indices[order] = np.cumsum(new_group) - 1
-        # lexsort is stable, so a group starts on its lowest corner - the
-        # same one the library path takes.
-        first = order[new_group]
+        indices = np.empty(n_rows, dtype=np.uint32)
+        idx_ptr, indices = as_c_uint_p(indices)
+        n_unique = int(fn(idx_ptr, None, n_rows,
+                          key.ctypes.data_as(ctypes.c_void_p), n_rows,
+                          key.shape[1] * key.itemsize))
+        # Lowest row per id without a sort: written descending, so the last
+        # write each id receives is its smallest row.
+        first = np.zeros(n_unique, dtype=np.int64)
+        first[indices[::-1]] = np.arange(n_rows - 1, -1, -1, dtype=np.int64)
+        if n_unique > 1 and not bool((np.diff(first) > 0).all()):
+            appearance = np.argsort(first, kind='stable')
+            rank = np.empty_like(appearance)
+            rank[appearance] = np.arange(len(appearance))
+            indices = rank[indices].astype(np.uint32)
+            first = first[appearance]
+        return indices, first
 
-    if len(first) > 1 and np.any(np.diff(first) < 0):
-        # Renumber from group order back to first-encounter order. The
-        # fallback always lands here, its groups being ordered by key.
-        appearance = np.argsort(first, kind='stable')
-        rank = np.empty_like(appearance)
-        rank[appearance] = np.arange(len(appearance))
-        indices = rank[indices]
-        first = first[appearance]
-    return indices.astype(np.uint32), first
+    # Columns packed into one int64 left to right, each shifted by its own
+    # range; when the next column would overflow, the packed value is first
+    # compressed to its group ids, and a column too wide on its own is ranked.
+    packed = np.zeros(n_rows, dtype=np.int64)
+    span = 1
+    for c in range(key.shape[1]):
+        col = key[:, c]
+        lo = int(col.min()) if n_rows else 0
+        width = (int(col.max()) - lo + 1) if n_rows else 1
+        if span * width >= 1 << 63:
+            uniq, packed = np.unique(packed, return_inverse=True)
+            packed = packed.astype(np.int64).ravel()
+            span = len(uniq)
+        if span * width >= 1 << 63:
+            uniq, col = np.unique(col, return_inverse=True)
+            col, lo, width = col.astype(np.int64).ravel(), 0, len(uniq)
+        packed = packed * width + (col - lo)
+        span *= width
+    _, first, indices = np.unique(packed, return_index=True, return_inverse=True)
+    indices = indices.ravel()
+
+    # Renumber from sort order back to first-encounter order.
+    appearance = np.argsort(first, kind='stable')
+    rank = np.empty_like(appearance)
+    rank[appearance] = np.arange(len(appearance))
+    return rank[indices].astype(np.uint32), first[appearance]
 
 
 def mesh_to_attribute_buffers(me, use_multi_uv=False, vgroup_weights=None,
                                key_normals=True, skip_unwrapped_uv=False,
-                               unwrapped_uv_names=None):
+                               unwrapped_uv_names=None, own_normals=None):
     """Per-loop dedup, like a GPU vertex buffer: every unique
-    (vertex, normal, uv, material) becomes its own entry. meshoptimizer's
-    simplifyWithAttributes is specifically designed to handle the resulting
-    attribute discontinuities (seams) gracefully as part of its cost metric,
-    rather than needing them locked or treated as hard mesh boundaries.
-    Material ID is baked into the dedup key (not passed to the simplifier
-    itself) per meshoptimizer's documented multi-material approach: this
-    makes material boundaries implicit mesh boundaries that survive
-    simplification automatically (protect them via vertex_lock when using
-    Permissive, since that mode explicitly allows crossing such boundaries).
-
-    Also captures a per-vertex 'importance' scalar (0-1): vgroup_weights when
-    a vertex group is used as the mask, else the luminance of the active
-    color attribute if present. Higher = more important = should be
-    simplified less. Not part of the dedup key (it's guidance, not topology).
-
-    use_multi_uv=False: only the active UV layer is captured, other channels
-    are dropped. True: every UV layer is captured - all of them go into the
-    dedup key (a seam existing only in UV2 must still split vertices there,
-    or its values get corrupted at that seam) and into the returned uvs
-    array, whose shape becomes (N, 2*num_layers). Either way the returned
-    uv_info dict records the captured layers' original names and
-    active/active_render indices so the rebuilt LOD mesh restores them."""
+    (vertex, normal, uv, material) becomes its own entry. Material ID sits in
+    the key, so material boundaries act as mesh boundaries.
+    Also returns a per-vertex importance scalar (0-1): vgroup_weights, else
+    luminance of the active color attribute. Guidance, not part of the key.
+    use_multi_uv keys on every UV layer - a seam only in UV2 must still split.
+    skip_unwrapped_uv drops find_unwrapped_uv_layers hits from key and buffers;
+    uv_info["blank"] carries their names so the LOD still gets the layer.
+    Last return value is the source vertex behind each buffer vertex, which is
+    what carries vertex groups onto the LOD. own_normals (loops, 3): read in
+    place of the mesh's corner normals (pre_cage_normals)."""
     me.calc_loop_triangles()
     if use_multi_uv:
         uv_layers = list(me.uv_layers)
@@ -483,14 +632,14 @@ def mesh_to_attribute_buffers(me, use_multi_uv=False, vgroup_weights=None,
         "active_index": active_index,
         "active_render": active_render,
     }
+
     color_layer = me.color_attributes.active_color if me.color_attributes else None
     color_per_loop = color_layer is not None and color_layer.domain == 'CORNER'
     color_per_point = color_layer is not None and color_layer.domain == 'POINT'
 
-    # Every color attribute layer is carried through per-vertex (guidance-style,
-    # like importance: not in the dedup key, not in the error metric - zero
-    # effect on simplification quality). CORNER layers collapse to one value
-    # per dedup vertex, so per-corner color seams are not preserved by design.
+    # Color layers are carried per-vertex only: not in the dedup key, not in
+    # the error metric. CORNER layers collapse to one value per dedup vertex,
+    # so per-corner color seams are not preserved.
     color_layers = list(me.color_attributes) if me.color_attributes else []
     color_info = {
         "names": [layer.name for layer in color_layers],
@@ -499,9 +648,9 @@ def mesh_to_attribute_buffers(me, use_multi_uv=False, vgroup_weights=None,
         "render_index": max(me.color_attributes.render_color_index, 0) if color_layers else 0,
     }
 
-    # Every buffer is pulled out of Blender whole (foreach_get) and the dedup
-    # runs on whole arrays, not as a Python loop over corners: at a few million
-    # triangles the per-corner RNA access alone costs tens of seconds.
+    # Every buffer is pulled out of Blender whole (foreach_get), never as a
+    # Python loop over corners: at a few million triangles the per-corner RNA
+    # access alone costs tens of seconds. The dedup itself is _dedup_corners.
     n_corners = len(me.loop_triangles) * 3
     n_loops = len(me.loops)
 
@@ -520,8 +669,11 @@ def mesh_to_attribute_buffers(me, use_multi_uv=False, vgroup_weights=None,
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
 
-    loop_normal = np.empty(n_loops * 3, dtype=np.float32)
-    me.corner_normals.foreach_get("vector", loop_normal)
+    if own_normals is not None and len(own_normals) == n_loops:
+        loop_normal = np.asarray(own_normals, dtype=np.float32).reshape(-1)
+    else:
+        loop_normal = np.empty(n_loops * 3, dtype=np.float32)
+        me.corner_normals.foreach_get("vector", loop_normal)
     corner_normal = loop_normal.reshape(-1, 3)[corner_loop]
 
     if uv_layers:
@@ -581,14 +733,18 @@ def mesh_to_attribute_buffers(me, use_multi_uv=False, vgroup_weights=None,
         vgroup_weights is not None or color_layer is not None,
         colors.astype(np.float32, copy=False),
         color_info,
+        first_vert.astype(np.int64, copy=False),
     )
 
 
 def _triangle_permutation(before, after):
     """Which source triangle each reordered triangle came from. The optimizers
-    move whole triples without touching them, so a stable sort of both by the
-    same key pairs them up, i-th duplicate to i-th. Keys must come from one
-    np.unique over both arrays, or the two numberings do not match."""
+    copy v0, v1, v2 verbatim, so a stable sort of both by the same key pairs
+    them up, i-th duplicate to i-th; keys must come from one np.unique over both
+    arrays, or the two numberings do not match. The key is the triple **in
+    order**, never sorted - sorting merges opposite windings and hands one face
+    of a double-sided pair the other's corner rows. Equal triples in equal order
+    stay ambiguous, and harmless: the row travels with them."""
     n = np.int64(max(int(before.max()) + 1, 1))
     both = np.concatenate([before, after], axis=0).astype(np.int64)
     pair = np.unique(both[:, 0] * n + both[:, 1], return_inverse=True)[1].ravel()
@@ -603,7 +759,7 @@ OVERDRAW_THRESHOLD = 1.05
 
 
 def gpu_optimize_buffers(positions, faces, corner_attr=None, colors=None,
-                         remap_vertices=True, importance=None):
+                         remap_vertices=True, src_vert=None, importance=None):
     """Reorder the finished buffers the way a GPU walks them: triangles for
     the post-transform vertex cache, then for overdraw, then vertices for
     fetch locality. Nothing moves in space and no triangle appears or
@@ -612,11 +768,12 @@ def gpu_optimize_buffers(positions, faces, corner_attr=None, colors=None,
     Returns everything unchanged when the library predates these calls, and
     skips the vertex pass when some vertex is unreferenced, since the remap
     leaves those out. faces stays indexed into positions; corner_attr follows
-    the triangle order because normals, UVs and materials are read through it.
-    colors and importance are per vertex and follow the vertex remap."""
+    the triangle order because normals, UVs and materials are read through it,
+    and comes back non-None even when it went in as None. colors, src_vert
+    and importance are per vertex and follow the vertex remap."""
     cache_fn = native_build.optimize_vertex_cache_fn()
     if cache_fn is None or faces is None or len(faces) == 0:
-        return positions, faces, corner_attr, colors, importance
+        return positions, faces, corner_attr, colors, src_vert, importance
     faces = np.ascontiguousarray(faces, dtype=np.uint32).reshape(-1, 3)
     n_vert = int(positions.shape[0])
     idx_ptr, idx = as_c_uint_p(faces.ravel())
@@ -636,9 +793,8 @@ def gpu_optimize_buffers(positions, faces, corner_attr=None, colors=None,
     new_faces = out.reshape(-1, 3)
     # A None corner_attr means the attributes are indexed by vertex, which the
     # vertex remap below stops being true - so it is seeded from the pre-remap
-    # indices and always returned. Without it normals, UVs and material ids keep
-    # the old numbering while faces carries the new one: measured on the
-    # searchlight at 20%, 99.9% of corners took their UV from the wrong place.
+    # indices and always returned. Without it normals, UVs and material ids
+    # keep the old numbering while faces carries the new one.
     if corner_attr is None:
         corner_attr = faces
     perm = _triangle_permutation(faces, new_faces)
@@ -658,15 +814,21 @@ def gpu_optimize_buffers(positions, faces, corner_attr=None, colors=None,
                 moved = np.empty_like(colors)
                 moved[order] = colors
                 colors = moved
+            if src_vert is not None:
+                moved = np.empty_like(src_vert)
+                moved[order] = src_vert
+                src_vert = moved
             if importance is not None:
                 moved = np.empty_like(importance)
                 moved[order] = importance
                 importance = moved
             new_faces = remap[new_faces]
-    return positions, new_faces, corner_attr, colors, importance
+    return positions, new_faces, corner_attr, colors, src_vert, importance
 
 
 GPU_ORDER_MARK = "sf_gpu_order"
+
+
 GPU_ORDER_TRACE = "sf_orig_corner"
 
 
@@ -682,6 +844,25 @@ def is_gpu_ordered(me):
     mark = me.get(GPU_ORDER_MARK)
     return (mark is not None and len(mark) == 2
             and mark[0] == len(me.vertices) and mark[1] == len(me.polygons))
+
+
+def _remap_vertex_refs(obj, remap):
+    """Hook modifiers and vertex-parented children hold vertex indices of the
+    mesh; the sort moved the vertices, so follow them (remap[old] = new). Every
+    object sharing the mesh counts, linked duplicates included."""
+    sharing = [o for o in bpy.data.objects if o.data is obj.data]
+    for user in sharing:
+        for mod in user.modifiers:
+            if mod.type == 'HOOK':
+                old = list(mod.vertex_indices)
+                if old:
+                    mod.vertex_indices_set(
+                        [int(remap[i]) for i in old if i < len(remap)])
+    for child in bpy.data.objects:
+        if child.parent in sharing and child.parent_type in {'VERTEX', 'VERTEX_3'}:
+            child.parent_vertices = tuple(
+                int(remap[i]) if i < len(remap) else int(i)
+                for i in child.parent_vertices)
 
 
 def reorder_object_for_gpu(obj):
@@ -711,7 +892,7 @@ def reorder_object_for_gpu(obj):
     me.vertices.foreach_get("co", pos)
 
     faces = tri_vert.reshape(-1, 3)
-    _, new_faces, tri_perm, _, _ = gpu_optimize_buffers(
+    _, new_faces, tri_perm, _, _, _ = gpu_optimize_buffers(
         pos.reshape(-1, 3), faces, np.arange(n_tri * 3).reshape(-1, 3),
         None, remap_vertices=False)
     tri_order = tri_perm[:, 0] // 3
@@ -775,6 +956,8 @@ def reorder_object_for_gpu(obj):
         bm.free()
         bm = None
         me.update()
+        if vert_remap is not None:
+            _remap_vertex_refs(obj, vert_remap)
 
         if carry_normals:
             trace = me.attributes.get(GPU_ORDER_TRACE)
@@ -809,20 +992,135 @@ def compact_after_simplify(positions, simplified_indices, normals=None, uvs=None
             new_colors, new_importance)
 
 
-MESHOPT_LOCK_BORDER = 1      # meshopt_SimplifyLockBorder
-MESHOPT_SPARSE = 2           # meshopt_SimplifySparse
-MESHOPT_ERROR_ABSOLUTE = 4   # meshopt_SimplifyErrorAbsolute
-MESHOPT_PRUNE = 8            # meshopt_SimplifyPrune
+def _open_edges(pos_id, tris):
+    """Per triangle corner edge (a -> next corner): True where no other
+    triangle uses the same two positions. Undirected, so a flipped face does
+    not open an edge. In the library when it has it (a hash count, the
+    same keys)."""
+    if NATIVE_WELD:
+        from . import core_native
+        got = core_native.open_edges(pos_id[tris], len(pos_id))
+        if got is not None:
+            return got
+    a = pos_id[tris].astype(np.int64)
+    b = a[:, [1, 2, 0]]
+    lo, hi = np.minimum(a, b).ravel(), np.maximum(a, b).ravel()
+    key = lo * np.int64(len(pos_id)) + hi
+    inverse, counts = np.unique(key, return_inverse=True, return_counts=True)[1:]
+    return (counts[inverse.ravel()] == 1).reshape(-1, 3)
+
+
+HOLE_FILL_SPAN = 0.03    # Fill Holes default: rims narrower than this x diagonal
+
+
+HOLE_FILL_EDGES = 64     # the automatic pass fills loops of at most this many edges
+
+
+OUTLINE_COS = 0.7        # owning faces within ~45 deg of the rim plane = a patch outline
+
+
+SLIT_RATIO = 0.001       # area / perimeter^2 under this = a zero-width crack, never an outline
+
+
+RIM_TOL = 0.005          # Vertex Update slack: a LOD rim vertex this x diagonal from a source rim vertex is the same
+
+
+def _loop_normal(positions, loop):
+    """Newell normal of the rim polygon in walking order (not unit)."""
+    p = positions[loop].astype(np.float64)
+    q = np.roll(p, -1, axis=0)
+    return np.array([np.sum((p[:, 1] - q[:, 1]) * (p[:, 2] + q[:, 2])),
+                     np.sum((p[:, 2] - q[:, 2]) * (p[:, 0] + q[:, 0])),
+                     np.sum((p[:, 0] - q[:, 0]) * (p[:, 1] + q[:, 1]))])
+
+
+def _is_outline(positions, loop, owner_normals):
+    """A rim walked in face-edge order runs clockwise around a hole and
+    counter-clockwise around a patch, so its Newell normal is against the
+    owning faces at a hole and with them around a card, a leaf, a decal.
+    Measured edge by edge (length-weighted mean of the cosines - summed
+    normals cancel around any rim): a wall steeper than ~45 deg at the
+    rim, a tube, a bowl, a scan with its floor cut away, reads as a hole."""
+    n = _loop_normal(positions, loop)
+    ln = float(np.linalg.norm(n))
+    if ln < 1e-30:
+        return False
+    p = positions[loop].astype(np.float64)
+    w = np.linalg.norm(np.roll(p, -1, axis=0) - p, axis=1)
+    # A crack has no area to speak of, and its normal is noise: a hole.
+    if 0.5 * ln < SLIT_RATIO * float(np.sum(w)) ** 2:
+        return False
+    lo = np.linalg.norm(owner_normals, axis=1)
+    good = (lo > 1e-30) & (w > 0.0)
+    if not good.any():
+        return False
+    cos = (owner_normals[good] @ (n / ln)) / lo[good]
+    return float(np.sum(cos * w[good]) / np.sum(w[good])) > OUTLINE_COS
+
+
+FAN_APEX_TRIES = 32      # apexes tried on a long rim; a short one tries every vertex
+
+
+def _fan_loops(positions, indices, loops):
+    """Append a fan over each loop; the hole runs against the faces' edge
+    direction. The apex is the rim vertex whose fan folds the fewest
+    triangles against the rim's normal (an L-shaped crack fans cleanly
+    only from its inner corner). Existing buffer vertices only, so every
+    attribute is in place."""
+    new = []
+    p = positions.astype(np.float64)
+    for loop, _, _, _ in loops:
+        rev = loop[::-1]
+        n = len(rev)
+        ref = -_loop_normal(positions, loop)
+        q = p[rev]
+        tries = range(n) if n <= FAN_APEX_TRIES else range(0, n, max(n // FAN_APEX_TRIES, 1))
+        best, apex = None, 0
+        for k in tries:
+            i = np.arange(n - 1)
+            i = i[(i != k) & (i + 1 != k)]
+            tri_n = np.cross(q[i] - q[k], q[i + 1] - q[k])
+            folded = int(np.count_nonzero(tri_n @ ref < 0.0))
+            if best is None or folded < best:
+                best, apex = folded, k
+                if folded == 0:
+                    break
+        rev = rev[apex:] + rev[:apex]
+        for i in range(1, n - 1):
+            new.append((rev[0], rev[i], rev[i + 1]))
+    if not new:
+        return indices
+    return np.concatenate([indices, np.asarray(new, dtype=indices.dtype).ravel()])
+
+
+def _mesh_parts(pos_id, tris):
+    """Connected part per vertex, joined through shared positions so a UV
+    seam does not cut a card in two. Min-label hooking plus pointer jumping:
+    a handful of rounds even on one large connected sheet."""
+    label = np.arange(len(pos_id), dtype=np.int64)
+    a = pos_id[tris[:, 0]]
+    edges = (np.concatenate([a, a]),
+             np.concatenate([pos_id[tris[:, 1]], pos_id[tris[:, 2]]]))
+    while True:
+        lu, lv = label[edges[0]], label[edges[1]]
+        if np.array_equal(lu, lv):
+            break
+        low = np.minimum(lu, lv)
+        np.minimum.at(label, lu, low)
+        np.minimum.at(label, lv, low)
+        while True:
+            jumped = label[label]
+            if np.array_equal(jumped, label):
+                break
+            label = jumped
+    return label[pos_id]
 
 
 def apply_sparse_option(options, positions, indices):
-    """meshopt_SimplifySparse states a precondition, not a preference: it is
-    valid exactly when the index buffer references only part of the vertex
-    buffer (it also makes target_error relative to that subset's extents).
-    That is a property of the buffers we just built - after the pre-prune
-    pass, or with loose vertices - so it's decided here instead of being a
-    checkbox users have no way to evaluate. Any incoming bit is cleared so a
-    stale preset can't force it on a dense buffer."""
+    """meshopt_SimplifySparse is a precondition, not a preference: valid only
+    when the index buffer references part of the vertex buffer (it also makes
+    target_error relative to that subset's extents). Decided from the buffers
+    themselves, so any incoming bit is cleared first."""
     options &= ~MESHOPT_SPARSE
     if len(indices):
         used = np.zeros(positions.shape[0], dtype=bool)
@@ -843,12 +1141,10 @@ def as_c_uint_p(np_array):
 
 
 def native_simplify_prune(positions, indices, prune_threshold):
-    """meshopt_simplifyPrune: standalone pre-pass that removes small
-    disconnected components whose size (relative to mesh extents) is below
-    prune_threshold, without doing any other simplification. Unlike the
-    MESHOPT_PRUNE option flag (whose threshold is tied to Target Error),
-    this gives an independent knob - e.g. aggressively strip debris at 0.1
-    while keeping the main simplification precise at a low Target Error."""
+    """meshopt_simplifyPrune: pre-pass that drops disconnected components
+    smaller than prune_threshold (relative to mesh extents) and does nothing
+    else. Independent of the MESHOPT_PRUNE flag, whose threshold is tied to
+    Target Error."""
     lib = native_build._native_lib
 
     destination = np.zeros_like(indices)
@@ -862,6 +1158,21 @@ def native_simplify_prune(positions, indices, prune_threshold):
         float(prune_threshold),
     )
     return destination[:count]
+
+
+def _position_groups(positions, scale=1e5):
+    """Group vertices by position quantized to 1/scale. Returns the sort order,
+    the group-start mask over it, and each sorted element's group
+    representative. lexsort is stable, so the representative is the group's
+    lowest original index."""
+    q = np.rint(np.asarray(positions, dtype=np.float64) * scale).astype(np.int64)
+    order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
+    sorted_q = q[order]
+    starts = np.ones(len(order), dtype=bool)
+    if len(order) > 1:
+        np.any(sorted_q[1:] != sorted_q[:-1], axis=1, out=starts[1:])
+    group = np.cumsum(starts) - 1
+    return order, starts, group, order[starts][group]
 
 
 def native_simplify_positions(positions, indices, target_index_count, target_error, options):
@@ -881,51 +1192,21 @@ def native_simplify_positions(positions, indices, target_index_count, target_err
     return destination[:count], result_error.value
 
 
-def _position_groups(positions, scale=1e5):
-    """Group vertices by position quantized to 1/scale, without a Python dict of
-    rounded tuples: at tens of millions of vertices that loop alone runs for
-    minutes. Returns the sort order, the group-start mask over it, and each
-    sorted element's group representative. lexsort is stable, so the
-    representative is the group's lowest original index - what iterating in
-    index order used to pick."""
-    q = np.rint(np.asarray(positions, dtype=np.float64) * scale).astype(np.int64)
-    order = np.lexsort((q[:, 2], q[:, 1], q[:, 0]))
-    sorted_q = q[order]
-    starts = np.ones(len(order), dtype=bool)
-    if len(order) > 1:
-        np.any(sorted_q[1:] != sorted_q[:-1], axis=1, out=starts[1:])
-    group = np.cumsum(starts) - 1
-    return order, starts, group, order[starts][group]
-
-
 def build_seam_protect_lock(positions, uvs, has_uv, mat_ids=None,
-                             protect_uv=True, protect_material=False):
-    """The docs' 'protect specific seams' recipe - group vertices by position,
-    flag any vertex whose UV or material ID differs from another vertex
-    sharing its position. Used with Permissive so the simplifier can collapse
-    freely everywhere except across the seams/material boundaries we
-    explicitly protect.
-
-    The grouping has to be exact, not quantized: the simplifier reads this
-    array through its own position remap, whose PositionHasher::equal is a
-    per-component float ==, and it only looks at the Protect bit inside the
-    Kind_Seam / Kind_Locked branch that same remap builds. A flag on a vertex
-    meshopt does not consider coincident is therefore never read - rounding
-    only pays for marks nobody looks at. _position_ids matches that ==,
-    -0.0 folded to 0.0 because IEEE calls those equal too.
-
-    The two clauses are separate switches: UV seams are an order of magnitude
-    more numerous than material boundaries, so protecting materials must not
-    cost the price of protecting every UV seam.
-
-    A vertex alone at its position can never differ from its own
-    representative, so single-vertex groups drop out on their own - no need to
-    filter them the way the per-group loop this replaces did."""
+                             protect_uv=True, protect_material=True):
+    """The docs' 'protect specific seams' recipe: group vertices by exact
+    position (_position_ids, matching the simplifier's PositionHasher::equal),
+    flag any whose UV or material ID differs from another vertex at the same
+    position. Used with Permissive, so collapses go through everywhere except
+    across the flagged seams. The two clauses are separate switches: UV seams
+    are an order of magnitude more numerous than material boundaries.
+    Each vertex is compared to its group's representative, not pairwise: in a
+    3+ wedge group the middle member goes unflagged, but that size is
+    Kind_Locked anyway and the bit is only read on Kind_Seam || Kind_Locked.
+    The copy is because _position_ids folds -0.0 in place."""
     lock = np.zeros(len(positions), dtype=np.uint8)
     if len(positions) == 0:
         return lock
-    # A copy: _position_ids folds -0.0 in the array it is handed, and these
-    # positions go on to meshopt untouched.
     rep = _position_ids(np.array(positions, dtype=np.float32, copy=True))
     differs = np.zeros(len(positions), dtype=bool)
     if has_uv and protect_uv:
@@ -939,15 +1220,29 @@ def build_seam_protect_lock(positions, uvs, has_uv, mat_ids=None,
     return lock
 
 
+def _build_attr_array(normals, uvs, has_uv, normal_weight, uv_weight, importance=None, importance_weight=0.0):
+    """Assemble the interleaved attribute array + matching per-attribute
+    weights that meshoptimizer expects. Optionally appends a vertex-color
+    importance column: higher color (weighted) = costlier to collapse.
+    `colors` adds the first layer's RGB so simplifyWithUpdate blends it - the
+    header's rule is that a zero-weight attribute is not updated. Column order
+    is load-bearing: the readback slices by it."""
+    cols = [normals * normal_weight]
+    if has_uv:
+        cols.append(uvs * uv_weight)
+    if importance is not None and importance_weight > 0.0:
+        cols.append((importance * importance_weight).reshape(-1, 1))
+    attrs = np.concatenate(cols, axis=1).astype(np.float32)
+    weights = np.ones(attrs.shape[1], dtype=np.float32)
+    return (np.ascontiguousarray(attrs), weights)
+
+
 def build_importance_priority(importance, strength):
     """meshopt_SimplifyVertex_Priority on the brightest `strength` fraction of
     the painted vertices. The flag is one bit (fillVertexQuadrics: weight 1.0 vs
     1e-7), so the count is the only dial - a brightness threshold alone jumps to
     full effect on a binary mask, where every painted vertex clears it at once.
-    Ties break on a hash of the index, or the subset clumps by vertex order.
-
-    This is what gives the mask teeth: the attribute column alone charges only
-    where the value changes, and on its own it measures as noise."""
+    Ties break on a hash of the index, or the subset clumps by vertex order."""
     if importance is None or strength <= 0.0 or len(importance) == 0:
         return None
     painted = np.flatnonzero(importance > 0.0)
@@ -1011,77 +1306,38 @@ def simplify_to_target(call, target_index_count, target_error, steps=4,
     return best[0], best[1], best[2], steps
 
 
-def _build_attr_array(normals, uvs, has_uv, normal_weight, uv_weight,
-                       importance=None, importance_weight=0.0):
-    """Assemble the interleaved attribute array + matching per-attribute
-    weights that meshoptimizer expects. Optionally appends a vertex-color
-    importance column: higher color (weighted) = costlier to collapse."""
-    cols = [normals * normal_weight]
-    if has_uv:
-        cols.append(uvs * uv_weight)
-    if importance is not None and importance_weight > 0.0:
-        cols.append((importance * importance_weight).reshape(-1, 1))
-    attrs = np.concatenate(cols, axis=1).astype(np.float32)
-    weights = np.ones(attrs.shape[1], dtype=np.float32)
-    return np.ascontiguousarray(attrs), weights
-
-
-def native_simplify_attributes(positions, normals, uvs, has_uv, indices,
-                                target_index_count, target_error, options,
-                                normal_weight, uv_weight, vertex_lock=None,
-                                importance=None, importance_weight=0.0):
+def native_simplify_attributes(positions, normals, uvs, has_uv, indices, target_index_count, target_error, options, normal_weight, uv_weight, vertex_lock=None, importance=None, importance_weight=0.0):
     lib = native_build._native_lib
-
-    attrs, weights = _build_attr_array(
-        normals, uvs, has_uv, normal_weight, uv_weight, importance, importance_weight)
-
+    attrs, weights = _build_attr_array(normals, uvs, has_uv, normal_weight, uv_weight, importance, importance_weight)
     destination = np.zeros_like(indices)
     dest_ptr, destination = as_c_uint_p(destination)
     idx_ptr, indices = as_c_uint_p(indices)
     pos_ptr, positions = as_c_float_p(positions)
     attr_ptr, attrs = as_c_float_p(attrs)
     weight_ptr, weights = as_c_float_p(weights)
-
     if vertex_lock is not None:
         lock_arr = np.ascontiguousarray(vertex_lock, dtype=np.uint8)
         lock_ptr = lock_arr.ctypes.data_as(c_ubyte_p)
     else:
         lock_arr = None
         lock_ptr = None
-
     result_error = ctypes.c_float(0.0)
-    count = lib.meshopt_simplifyWithAttributes(
-        dest_ptr, idx_ptr, len(indices),
-        pos_ptr, positions.shape[0], positions.shape[1] * 4,
-        attr_ptr, attrs.shape[1] * 4,
-        weight_ptr, attrs.shape[1],
-        lock_ptr,
-        int(target_index_count), float(target_error), options, ctypes.byref(result_error),
-    )
-    return destination[:count], result_error.value
-
-
-# Furthest a seam wedge's solved normal may sit from its group's mean and still
-# be unified. Measured splits across a seam on a smooth source run to 32
-# degrees between the two sides (ivy), 16 from the mean.
-WEDGE_UNIFY_MAX_ANGLE = math.radians(45.0)
-# Faces of one group further apart than this are a fold. The folds that zero
-# a fan measure dot -1.0 (car); a smooth-shaded right-angle corner is 0, and
-# rejecting it kept 282 seam edges sharp on the searchlight instead of 66.
-WEDGE_FOLD_DOT = math.cos(math.radians(120.0))
+    count = lib.meshopt_simplifyWithAttributes(dest_ptr, idx_ptr, len(indices), pos_ptr, positions.shape[0], positions.shape[1] * 4, attr_ptr, attrs.shape[1] * 4, weight_ptr, attrs.shape[1], lock_ptr, int(target_index_count), float(target_error), options, ctypes.byref(result_error))
+    return (destination[:count], result_error.value)
 
 
 def unify_wedge_normals(positions, normals, new_normals, indices, new_positions):
     """The solve fits each wedge's normal on its own, so the two sides of a UV
     seam come back up to 32 degrees apart (ivy, 20%) and Blender marks every
-    such edge sharp - an engine then splits vertices along it. Wedges that
-    shared both position and normal in the source get the mean of their solved
-    normals; a real hard edge, split in the source, stays split. So does a
-    group spread wider than WEDGE_UNIFY_MAX_ANGLE, or one whose wedges' own
-    faces point against each other: one normal across a fold makes Blender
-    zero the fan. Faces against faces, not against the normal: foliage normals
-    point away from the plant, not along the card. Only corners the index
-    buffer uses are touched."""
+    such edge sharp. Wedges that shared both position and normal in the source
+    get the mean of their solved normals; a real hard edge, split in the
+    source, stays split. So does a group spread wider than
+    WEDGE_UNIFY_MAX_ANGLE, or one whose wedges' own faces point against each
+    other: a face folded back onto its neighbour, and one normal across a fold
+    makes Blender zero the fan (car: 2 zero corners -> 16 ungated, 8 with the
+    angle alone). Faces against faces, not against the normal: foliage
+    normals point away from the plant, not along the card (ivy: 61 edges kept
+    sharp that way). Only corners the index buffer uses are touched."""
     if normals is None or len(indices) == 0:
         return new_normals
     tris = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
@@ -1116,128 +1372,701 @@ def unify_wedge_normals(positions, normals, new_normals, indices, new_positions)
     return out
 
 
-def native_simplify_with_update(positions, normals, uvs, has_uv, indices,
-                                 target_index_count, target_error, options,
-                                 normal_weight, uv_weight, vertex_lock=None,
-                                 importance=None, importance_weight=0.0):
-    """meshopt_simplifyWithUpdate actually moves vertex positions and
-    attributes to better-fitting locations for the new topology (rather than
-    only choosing among the original vertices), which reduces UV/shape
-    distortion at very aggressive simplification ratios. It mutates
-    indices/vertex_positions/vertex_attributes IN PLACE, so we work on our
-    own private copies and rebuild a clean, compacted mesh afterward."""
-    attrs, weights = _build_attr_array(
-        normals, uvs, has_uv, normal_weight, uv_weight, importance, importance_weight)
-
+def native_simplify_with_update(positions, normals, uvs, has_uv, indices, target_index_count, target_error, options, normal_weight, uv_weight, vertex_lock=None, importance=None, importance_weight=0.0):
+    """meshopt_simplifyWithUpdate moves vertices and attributes to fit the new
+    topology instead of only picking among the originals - less UV and shape
+    distortion at aggressive ratios. It mutates indices, positions and
+    attributes in place, hence the private copies."""
+    attrs, weights = _build_attr_array(normals, uvs, has_uv, normal_weight, uv_weight, importance, importance_weight)
     src_positions = positions
     positions = np.ascontiguousarray(positions, dtype=np.float32).copy()
     indices = np.ascontiguousarray(indices, dtype=np.uint32).copy()
     attrs = np.ascontiguousarray(attrs, dtype=np.float32)
-
     idx_ptr = indices.ctypes.data_as(c_uint_p)
     pos_ptr = positions.ctypes.data_as(c_float_p)
     attr_ptr = attrs.ctypes.data_as(c_float_p)
     weight_ptr, weights = as_c_float_p(weights)
-
     if vertex_lock is not None:
         lock_arr = np.ascontiguousarray(vertex_lock, dtype=np.uint8)
         lock_ptr = lock_arr.ctypes.data_as(c_ubyte_p)
     else:
         lock_arr = None
         lock_ptr = None
-
     result_error = ctypes.c_float(0.0)
-    count = native_build._native_lib.meshopt_simplifyWithUpdate(
-        idx_ptr, len(indices),
-        pos_ptr, positions.shape[0], positions.shape[1] * 4,
-        attr_ptr, attrs.shape[1] * 4,
-        weight_ptr, attrs.shape[1],
-        lock_ptr,
-        int(target_index_count), float(target_error), options, ctypes.byref(result_error),
-    )
-
+    count = native_build._native_lib.meshopt_simplifyWithUpdate(idx_ptr, len(indices), pos_ptr, positions.shape[0], positions.shape[1] * 4, attr_ptr, attrs.shape[1] * 4, weight_ptr, attrs.shape[1], lock_ptr, int(target_index_count), float(target_error), options, ctypes.byref(result_error))
     new_indices = indices[:count]
-
-    # attrs holds weighted values; divide back out to recover true units.
-    # (The trailing importance column, if any, is ignored on the way out.)
-    #
-    # At weight 0 the column went in as zeros, so there is nothing to divide
-    # back - reading it would hand the LOD a zeroed attribute. Return the input
-    # instead, which is what weight 0 means: the meshoptimizer header updates
-    # only the attributes with a non-zero weight.
     if normal_weight:
         new_normals = attrs[:, :3] / normal_weight
-        # simplifyWithUpdate blends attribute values, so normals come back
-        # non-unit-length; the meshoptimizer README requires renormalizing
-        # ("Attributes that have specific constraints like normals ... should
-        # be renormalized or clamped after the function returns new data").
         lengths = np.linalg.norm(new_normals, axis=1, keepdims=True)
         np.divide(new_normals, lengths, out=new_normals, where=lengths > 1e-12)
-        new_normals = unify_wedge_normals(src_positions, normals, new_normals,
-                                          new_indices, positions)
+        new_normals = unify_wedge_normals(src_positions, normals, new_normals, new_indices, positions)
     else:
         new_normals = np.array(normals, dtype=np.float32, copy=True)
+    uv_cols = uvs.shape[1] if has_uv else 0
     if not has_uv:
         new_uvs = None
     elif uv_weight:
-        new_uvs = attrs[:, 3:3 + uvs.shape[1]] / uv_weight
+        new_uvs = attrs[:, 3:3 + uv_cols] / uv_weight
     else:
         new_uvs = np.array(uvs, dtype=np.float32, copy=True)
-
-    return positions, new_indices, new_normals, new_uvs, result_error.value
-
-
-def _target_index_count(index_count, ratio, target_tris=0):
-    """How many indices to ask the library for, from either unit.
-
-    An absolute triangle count is how platform budgets are written, and it
-    does not compound the way a percentage does: 50% of 50% is 25% of the
-    source, while "5000 triangles" is five thousand either way.
-
-    The clamp to index_count is not defensive, it is required:
-    meshopt_simplify* asserts on target_index_count > index_count, and on
-    Windows that assert is a modal dialog on top of Blender."""
-    count = int(target_tris) * 3 if target_tris else int(index_count * ratio)
-    count = max(3, count)
-    count -= count % 3
-    return min(count, index_count)
+    new_colors = None
+    return (positions, new_indices, new_normals, new_uvs, new_colors, result_error.value)
 
 
-def mesh_tri_count(me):
-    """Triangle count of a mesh (n-gons counted as len-2 tris), via foreach_get
-    so it stays cheap even on dense meshes."""
-    n = len(me.polygons)
-    if n == 0:
-        return 0
-    loop_totals = np.empty(n, dtype=np.int32)
-    me.polygons.foreach_get("loop_total", loop_totals)
-    return int(np.maximum(loop_totals - 2, 0).sum())
+UV_ISLAND_TOL = 1.0 / 2048.0
+
+
+UV_ISLAND_MIN_AREA = 1.0
+
+
+UV_ISLAND_MIN_TRIS = 8
+
+
+def _uv_vertex_ids(pos_id, uv):
+    """Same id for wedges on one position with bit-identical UV: one vertex
+    of the layout. Lowest member, as _position_ids."""
+    b = np.ascontiguousarray(uv, dtype=np.float32).copy()
+    b[b == 0.0] = 0.0
+    b = b.view(np.uint32)
+    key = (b[:, 0].astype(np.uint64) << np.uint64(32)) | b[:, 1].astype(np.uint64)
+    uv_id = np.unique(key, return_inverse=True)[1].ravel().astype(np.uint64)
+    key = pos_id.astype(np.uint64) * np.uint64(len(pos_id)) + uv_id
+    first, inverse = np.unique(key, return_index=True, return_inverse=True)[1:]
+    return first[inverse.ravel()].astype(np.int64, copy=False)
+
+
+def _island_grid(island, spacing):
+    """Offset per island: a cell of a cube grid, so one BVH answers 'nearest
+    point on island I' and float32 stays fine (3203 islands: 15 cells a side)."""
+    n = int(island.max()) + 1 if len(island) else 1
+    k = max(1, int(np.ceil(n ** (1.0 / 3.0) - 1e-9)))
+    i = np.arange(n, dtype=np.int64)
+    return np.stack([i % k, (i // k) % k, i // (k * k)], axis=1) * spacing
+
+
+def _tri_spread(points, src_tris, chunk=1 << 20):
+    """Per triangle: centroid and the farthest corner from it, float32, in
+    chunks - a 12M-triangle scan would gather 864 MB at once."""
+    n, dim = len(src_tris), points.shape[1]
+    cent = np.empty((n, dim), dtype=np.float32)
+    half = np.empty(n, dtype=np.float32)
+    for lo in range(0, n, chunk):
+        q = points[src_tris[lo:lo + chunk]]
+        c = q.mean(axis=1)
+        cent[lo:lo + chunk] = c
+        half[lo:lo + chunk] = np.sqrt(((q - c[:, None]) ** 2).sum(axis=2)).max(axis=1)
+    return cent, half
+
+
+def _tris_near(cent, half, tri_island, q_island, queries, radii, max_cells=4):
+    """Indices of the triangles of the queries' islands that may hold a point
+    within its radius of a query: a grid of cells the median radius plus the
+    99th-percentile triangle wide, each query's cell and as many neighbours
+    as its own radius needs; triangles wider than that are always in, and a
+    query needing more than max_cells takes its whole island. A superset, so
+    a BVH over it answers as one over all."""
+    idx = np.flatnonzero(np.isin(tri_island, np.unique(q_island)))
+    if not len(idx) or not len(queries):
+        return idx[:0]
+    h = half[idx]
+    cap = float(np.percentile(h, 99))
+    # The margin covers float32 centroids against float64 queries.
+    size = max((float(np.median(radii)) + cap) * (1.0 + 1e-4), 1e-12)
+    reach = np.ceil((radii + cap) / size).astype(np.int64)
+    whole = reach > max_cells
+    dim = queries.shape[1]
+    origin = np.minimum(queries.min(axis=0), cent[idx].min(axis=0)) - size * (max_cells + 1)
+    q_cell = np.floor((queries - origin) / size).astype(np.int64)
+    t_cell = np.floor((cent[idx] - origin) / size).astype(np.int64)
+    dims = np.maximum(q_cell.max(axis=0), t_cell.max(axis=0)) + 2 * max_cells + 3
+    if float(np.prod(dims.astype(np.float64))) > 2.0 ** 62:
+        return idx
+
+    def key(c):
+        k = np.zeros(len(c), dtype=np.int64)
+        for d in range(dim):
+            k = k * int(dims[d]) + c[:, d]
+        return k
+
+    hot = []
+    for k in np.unique(reach[~whole]):
+        span = np.arange(-k, k + 1)
+        steps = np.stack(np.meshgrid(*[span] * dim, indexing='ij'), axis=-1).reshape(-1, dim)
+        cells = q_cell[(reach == k) & ~whole]
+        hot.append(key((cells[:, None, :] + steps[None]).reshape(-1, dim)))
+    keep = h > cap
+    if hot:
+        keep |= np.isin(key(t_cell), np.unique(np.concatenate(hot)))
+    if whole.any():
+        keep |= np.isin(tri_island[idx], np.unique(q_island[whole]))
+    return idx[keep]
+
+
+def _bvh_over(coords, src_tris, sel, n_verts):
+    """BVH over the source triangles sel, sharing their vertices; coords(v)
+    gives the vertices' coordinates. Most of the mesh selected, every vertex
+    goes in rather than paying for the compaction. None when sel is empty."""
+    from mathutils.bvhtree import BVHTree
+    if not len(sel):
+        return None
+    if 2 * len(sel) > len(src_tris):
+        verts, local = np.arange(n_verts), src_tris[sel]
+    else:
+        verts, local = np.unique(src_tris[sel], return_inverse=True)
+    return BVHTree.FromPolygons(coords(verts).tolist(),
+                                local.reshape(-1, 3).tolist(), all_triangles=True)
+
+
+def _barycentric_uv(tri_pos, tri_uv, q):
+    """UV at q on each triangle; q lies on it (BVH nearest), degenerate
+    triangles take their first corner."""
+    a, b, c = tri_pos[:, 0], tri_pos[:, 1], tri_pos[:, 2]
+    v0, v1, v2 = b - a, c - a, q - a
+    d00 = np.einsum('ij,ij->i', v0, v0)
+    d01 = np.einsum('ij,ij->i', v0, v1)
+    d11 = np.einsum('ij,ij->i', v1, v1)
+    d20 = np.einsum('ij,ij->i', v2, v0)
+    d21 = np.einsum('ij,ij->i', v2, v1)
+    den = d00 * d11 - d01 * d01
+    ok = np.abs(den) > 1e-30
+    safe = np.where(ok, den, 1.0)
+    w1 = np.where(ok, (d11 * d20 - d01 * d21) / safe, 0.0)
+    w2 = np.where(ok, (d00 * d21 - d01 * d20) / safe, 0.0)
+    w = np.clip(np.stack([1.0 - w1 - w2, w1, w2], axis=1), 0.0, 1.0)
+    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-30)
+    return np.einsum('ij,ijk->ik', w, tri_uv)
+
+
+def _repair_applies(repair_uv_islands, has_uv, options, protect_uv_seams):
+    """Only an unprotected seam under Permissive can tear; anywhere else the
+    repair would build its BVHs to find nothing."""
+    return bool(repair_uv_islands and has_uv and not protect_uv_seams
+                and options & native_build.MESHOPT_PERMISSIVE)
+
+
+def repair_torn_uv_islands(src_pos, src_idx, src_uv, faces, row_src, row_pos,
+                           row_uv):
+    """Permissive without Protect UV Seams collapses across a seam: a LOD
+    triangle keeps corners of two islands and its texture smears across the
+    atlas. Each triangle takes the island most of its corners came from
+    (three islands: the one nearest its centroid). A corner whose UV is off
+    that island in UV space - another island's, or one Vertex Update solved
+    between two - gets a copy of its row whose UV is the source's at the
+    nearest point of the island. A corner of another island lying on this
+    one's texels stays: foliage cards share one leaf, mirrored halves one
+    layout, and such a triangle shows the right texture (ivy at 5%: area off
+    its source UV 14% -> 43% when every such corner was re-read).
+    Per UV channel, islands of that channel.
+    src_*: the buffers the simplifier was handed (UVs as read). faces index
+    rows; row_src is the source vertex behind each row, row_pos / row_uv its
+    values after the simplify. Returns (faces, copy_of, uv, corners,
+    triangles): copy_of maps every row, appended copies included, to the row
+    it copies; uv covers them all."""
+    from mathutils import Vector
+    src_tris = np.asarray(src_idx, dtype=np.int64).reshape(-1, 3)
+    tris = np.asarray(faces, dtype=np.int64).reshape(-1, 3).copy()
+    n_w = len(src_pos)
+    copy_of = np.arange(len(row_pos), dtype=np.int64)
+    src_of = np.asarray(row_src, dtype=np.int64)
+    uv_out = np.array(row_uv, dtype=np.float32, copy=True)
+    corners_fixed = 0
+    faces_fixed = np.zeros(len(tris), dtype=bool)
+    if not len(src_tris) or not len(tris):
+        return faces, copy_of, uv_out, 0, 0
+    pos_id = _position_ids(np.array(src_pos, dtype=np.float32, copy=True))
+    p64 = np.asarray(src_pos, dtype=np.float64)
+    used = np.zeros(n_w, dtype=bool)
+    used[src_tris.ravel()] = True
+    lo = p64[used].min(axis=0)
+    # Ample for a LOD vertex Vertex Update moved off the source's box.
+    spacing = 4.0 * float(np.linalg.norm(p64[used].max(axis=0) - lo)) + 1e-6
+    rel = p64 - lo
+    row_rel = np.asarray(row_pos, dtype=np.float64) - lo
+    cent3 = half3 = tri_area = None
+
+    for ch in range(src_uv.shape[1] // 2):
+        cols = slice(2 * ch, 2 * ch + 2)
+        island = _mesh_parts(_uv_vertex_ids(pos_id, src_uv[:, cols]), src_tris)
+        island = np.unique(island, return_inverse=True)[1].ravel()
+        n_isl = int(island.max()) + 1
+
+        ci = island[src_of[tris]]
+        face = np.where((ci[:, 0] == ci[:, 1]) | (ci[:, 0] == ci[:, 2]),
+                        ci[:, 0], ci[:, 1])
+        odd = np.flatnonzero((ci[:, 0] != ci[:, 1]) & (ci[:, 0] != ci[:, 2])
+                             & (ci[:, 1] != ci[:, 2]))
+        # Nothing crossed a seam and no UV moved: every corner is its own.
+        if (ci == face[:, None]).all() and not _uv_moved(
+                uv_out[:, cols], src_uv[:, cols], src_of):
+            continue
+
+        uv_src = np.asarray(src_uv[:, cols], dtype=np.float64)
+        tri_island = island[src_tris[:, 0]]
+        grid = _island_grid(island, spacing)
+        if cent3 is None:
+            cent3, half3 = _tri_spread(rel, src_tris)
+            tri_area = np.empty(len(src_tris))
+            for k in range(0, len(src_tris), 1 << 20):
+                q = rel[src_tris[k:k + (1 << 20)]]
+                tri_area[k:k + (1 << 20)] = 0.5 * np.linalg.norm(
+                    np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]), axis=1)
+        span = float(np.ptp(uv_src[used], axis=0).max()) + 1.0
+
+        def at3(v):
+            return rel[v] + grid[island[v]]
+
+        def at_uv(v):
+            out = np.empty((len(v), 3))
+            out[:, :2] = uv_src[v]
+            out[:, 2] = island[v] * (4.0 * span)
+            return out
+
+        if len(odd):
+            # Nearest island to the centroid among its corners' three; each
+            # corner's own source point bounds the distance to its island.
+            centre = row_rel[copy_of[tris[odd]]].mean(axis=1)
+            reach = np.linalg.norm(rel[src_of[tris[odd]]] - centre[:, None], axis=2)
+            bvh = _bvh_over(at3, src_tris, _tris_near(
+                cent3, half3, tri_island, ci[odd].ravel(), np.repeat(centre, 3, axis=0),
+                reach.ravel()), n_w)
+            for k, f in enumerate(odd):
+                dist = [bvh.find_nearest(Vector(centre[k] + grid[i]))[3] for i in ci[f]]
+                face[f] = ci[f, int(np.argmin(dist))]
+
+        # Per (row, island). Its own island, within UV_ISLAND_TOL of its
+        # source UV: on it for sure. The rest ask a UV-space BVH, each island
+        # on its own z so a query sees only it. Built whole: Vertex Update
+        # moves a far LOD's UVs past their 1-ring (scan_bug: 8 of 4458 stay
+        # inside it), and the queries cover the atlas.
+        keys, inverse = np.unique(tris * n_isl + face[:, None], return_inverse=True)
+        k_row, k_isl = np.divmod(keys, n_isl)
+        own = island[src_of[k_row]] == k_isl
+        drift = np.abs(uv_out[k_row, cols] - uv_src[src_of[k_row]]).max(axis=1)
+        ask = np.flatnonzero(~own | (drift > UV_ISLAND_TOL))
+        off = np.zeros(len(keys), dtype=bool)
+        if len(ask):
+            q_uv = uv_out[k_row[ask], cols].astype(np.float64)
+            bvh_uv = _bvh_over(at_uv, src_tris, np.flatnonzero(
+                np.isin(tri_island, np.unique(k_isl[ask]))), n_w)
+            for j, (u, v) in zip(ask, q_uv):
+                off[j] = bvh_uv is None or bvh_uv.find_nearest(
+                    Vector((u, v, k_isl[j] * (4.0 * span))), UV_ISLAND_TOL)[2] is None
+        bad = off[inverse.ravel()].reshape(tris.shape)
+        # Another island's corner on an island this small against the
+        # triangle stays: foliage cards under a far LOD's triangle. Pulled
+        # onto one card, the triangle shows its border texels, often alpha
+        # (ivy 5%: area off its source UV 14% -> 43%).
+        p = row_rel[copy_of[tris]]
+        lod_area = 0.5 * np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
+        isl_area = np.bincount(tri_island, weights=tri_area, minlength=n_isl)
+        isl_tris = np.bincount(tri_island, minlength=n_isl)
+        small = ((isl_area[face] < UV_ISLAND_MIN_AREA * lod_area)
+                 | (isl_tris[face] < UV_ISLAND_MIN_TRIS))
+        bad &= ~((ci != face[:, None]) & small[:, None])
+        if not bad.any():
+            continue
+        f_idx, c_idx = np.nonzero(bad)
+        rows = tris[f_idx, c_idx]
+        target = face[f_idx]
+        _, first, inverse = np.unique(rows * n_isl + target, return_index=True,
+                                      return_inverse=True)
+        u_rows, u_target = rows[first], target[first]
+        inverse = inverse.ravel()
+        # Two candidates per corner, both on the island: the source's UV at
+        # the nearest point in 3D, and the nearest point in UV space to the
+        # UV it has. The one nearer the triangle's other, sound corners
+        # wins - a triangle stays compact in UV. Read off in 3D, a corner of
+        # a wrapped island (a head) can land across the seam on the island's
+        # far border (head 5%: area off its source UV 2.0% -> 5.8%); pulled
+        # in UV, a blend of two islands lands on an arbitrary border point
+        # (scan_bug's face stayed broken).
+        sound = ~bad[f_idx]                         # (corners, 3)
+        sound[np.arange(len(f_idx)), c_idx] = False
+        others = uv_out[tris[f_idx], cols].astype(np.float64)
+        ref = np.zeros((len(u_rows), 2))
+        cnt = np.zeros(len(u_rows))
+        np.add.at(ref, inverse, (others * sound[:, :, None]).sum(axis=1))
+        np.add.at(cnt, inverse, sound.sum(axis=1))
+        has = cnt > 0
+        ref[has] /= cnt[has, None]
+
+        # In 3D: a corner of the triangle's own island bounds the distance,
+        # its source point lies on the island.
+        p_q = row_rel[copy_of[u_rows]]
+        home = (ci[f_idx] == target[:, None])
+        gap = np.where(home, np.linalg.norm(rel[src_of[tris[f_idx]]] - p_q[inverse][:, None],
+                                            axis=2), np.inf).min(axis=1)
+        bound = np.full(len(u_rows), np.inf)
+        np.minimum.at(bound, inverse, gap)
+        sel3 = _tris_near(cent3, half3, tri_island, u_target, p_q, bound)
+        bvh = _bvh_over(at3, src_tris, sel3, n_w)
+        hit_tri = np.empty(len(u_rows), dtype=np.int64)
+        hit_loc = np.empty((len(u_rows), 3))
+        for j, i in enumerate(u_target):
+            loc, _, t, _ = bvh.find_nearest(Vector(p_q[j] + grid[i]))
+            hit_tri[j] = sel3[t]
+            hit_loc[j] = tuple(loc)
+        hit_loc -= grid[u_target]
+        corner = src_tris[hit_tri]
+        read = _barycentric_uv(
+            rel[corner], np.asarray(src_uv, dtype=np.float64)[corner][:, :, cols],
+            hit_loc)
+
+        # In UV: only worth a look within |read - ref| + |uv - ref| of the
+        # UV it has; anything further loses to read anyway.
+        near = np.full((len(u_rows), 2), np.inf)
+        cur = uv_out[u_rows, cols].astype(np.float64)
+        lim = (np.linalg.norm(read - ref, axis=1) + np.linalg.norm(cur - ref, axis=1))
+        # The UV BVH above holds every bad pair's island: they all asked.
+        for j in np.flatnonzero(has):
+            loc = bvh_uv.find_nearest(
+                Vector((cur[j, 0], cur[j, 1], u_target[j] * (4.0 * span))), lim[j])[0]
+            if loc is not None:
+                near[j] = (loc.x, loc.y)
+        pick_near = has & (np.linalg.norm(near - ref, axis=1)
+                           < np.linalg.norm(read - ref, axis=1))
+        new_uv = uv_out[u_rows].copy()
+        new_uv[:, cols] = np.where(pick_near[:, None], near, read)
+        base = len(copy_of)
+        copy_of = np.concatenate([copy_of, copy_of[u_rows]])
+        src_of = np.concatenate([src_of, src_of[u_rows]])
+        uv_out = np.concatenate([uv_out, new_uv.astype(np.float32)])
+        tris[f_idx, c_idx] = base + inverse
+        corners_fixed += len(rows)
+        faces_fixed[f_idx] = True
+
+    return (tris.ravel().astype(np.uint32), copy_of, uv_out, corners_fixed,
+            int(faces_fixed.sum()))
+
+
+def _uv_moved(row_uv, src_uv, src_of):
+    """Any row whose UV is no longer its source vertex's: Vertex Update ran."""
+    return not np.array_equal(np.asarray(row_uv, dtype=np.float32),
+                              np.asarray(src_uv, dtype=np.float32)[src_of])
 
 
 def _select_only(obj):
-    """Make obj the sole selected + active object in OBJECT mode - required
-    before running a modifier operator on it."""
     view_layer = bpy.context.view_layer
-    if obj.mode != 'OBJECT':
-        bpy.ops.object.mode_set(mode='OBJECT')
     for o in view_layer.objects:
         o.select_set(o == obj)
     view_layer.objects.active = obj
 
 
+PANEL_MIN_SIZE = 0.05                 # sqrt(area) as a fraction of the bbox diagonal
+
+
+PANEL_MIN_SMEAR = 0.6                 # share of the panel's area that must be smeared
+
+
+def _planar_patches(bm, tol):
+    """Groups of faces lying in one plane within `tol`, grown from the running
+    mean normal (not pairwise, or a cylinder would grow into one long strip)."""
+    seen, out = set(), []
+    for face in bm.faces:
+        if face.index in seen:
+            continue
+        mean = face.normal.copy()
+        patch, queue = [face], [face]
+        seen.add(face.index)
+        while queue:
+            current = queue.pop()
+            for edge in current.edges:
+                for other in edge.link_faces:
+                    if other.index in seen:
+                        continue
+                    if other.normal.angle(mean, math.pi) <= tol:
+                        seen.add(other.index)
+                        patch.append(other)
+                        queue.append(other)
+                        mean = (mean * (len(patch) - 1) + other.normal).normalized()
+        out.append((patch, mean))
+    return out
+
+
+def flatten_planar_panels(obj, bevel_ratio=0.02):
+    """Set the corner normals of flat panels from their own plane - by hand,
+    Alt+N > Set from Faces. Simplification collapses a chamfer strip into one
+    huge triangle whose gradient then smears across the panel. A patch counts
+    as a panel only when the faces across its border are slivers under
+    bevel_ratio of its area - a chamfer, not a discretised cylinder."""
+    me = obj.data
+    if not me.polygons or not hasattr(me, "corner_normals"):
+        return 0
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        coords = [v.co for v in bm.verts]
+        if not coords:
+            return 0
+        diagonal = math.sqrt(sum(
+            (max(c[i] for c in coords) - min(c[i] for c in coords)) ** 2
+            for i in range(3)))
+        if diagonal <= 0.0:
+            return 0
+
+        normals = [me.corner_normals[i].vector.copy() for i in range(len(me.loops))]
+        flattened = 0
+        for patch, mean in _planar_patches(bm, PANEL_PLANE_TOL):
+            if len(patch) < 2:
+                continue
+            area = sum(f.calc_area() for f in patch)
+            if math.sqrt(area) / diagonal < PANEL_MIN_SIZE:
+                continue
+            drift = max(normals[loop.index].angle(mean, 0.0)
+                        for f in patch for loop in f.loops)
+            if drift < PANEL_MIN_DRIFT:
+                continue
+            # How much of the panel the gradient covers. While the chamfer is
+            # still tessellated only the rim blends; once it collapses the
+            # smear spreads over the whole face.
+            smeared = sum(f.calc_area() for f in patch
+                          if max(normals[loop.index].angle(mean, 0.0)
+                                 for loop in f.loops) > PANEL_OFF_PLANE)
+            if smeared < PANEL_MIN_SMEAR * area:
+                continue
+            inside = {f.index for f in patch}
+            neighbours = {f.index: f for e in bm.edges
+                          if len([x for x in e.link_faces if x.index in inside]) == 1
+                          for f in e.link_faces if f.index not in inside}
+            if not neighbours:
+                continue
+            ratios = sorted(f.calc_area() / area for f in neighbours.values())
+            if ratios[len(ratios) // 2] > bevel_ratio:
+                continue
+            for f in patch:
+                for loop in f.loops:
+                    normals[loop.index] = mean
+            flattened += 1
+    finally:
+        bm.free()
+
+    if flattened:
+        me.normals_split_custom_set(normals)
+    return flattened
+
+
+def generate_normals(obj, crease_angle, smoothing):
+    """Per-corner normals from meshoptimizer as custom split normals; False
+    when the build lacks the export. Edges above crease_angle stay hard;
+    smoothing is a Laplacian relaxation weighted by normal alignment, so
+    creases survive it. Custom normals override sharp edges - this replaces
+    edge marking rather than adding to it."""
+    fn = native_build.generate_normals_fn()
+    if fn is None:
+        return False
+    me = obj.data
+    me.calc_loop_triangles()
+    tri_count = len(me.loop_triangles)
+    vert_count = len(me.vertices)
+    if tri_count == 0 or vert_count == 0:
+        return False
+
+    indices = np.empty(tri_count * 3, dtype=np.uint32)
+    me.loop_triangles.foreach_get("vertices", indices)
+    loops = np.empty(tri_count * 3, dtype=np.int32)
+    me.loop_triangles.foreach_get("loops", loops)
+    positions = np.empty(vert_count * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", positions)
+
+    result = np.empty(tri_count * 3 * 3, dtype=np.float32)
+    fn(result.ctypes.data_as(c_float_p),
+       indices.ctypes.data_as(c_uint_p), tri_count * 3,
+       positions.ctypes.data_as(c_float_p), vert_count, 12,
+       ctypes.c_float(crease_angle), ctypes.c_float(smoothing))
+
+    # One normal per triangle corner comes back; Blender wants one per loop.
+    # loop_triangles carries the mapping, so this holds for ngons too.
+    loop_normals = np.zeros((len(me.loops), 3), dtype=np.float32)
+    loop_normals[loops] = result.reshape(-1, 3)
+    # A flat-shaded face ignores custom normals, so make sure none are left.
+    me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), dtype=np.int32))
+    me.normals_split_custom_set(loop_normals)
+    return True
+
+
+NATIVE_UNION = True
+
+
+_RELAX_LATER = []
+
+
+def relax_normals_on_marks(obj, smoothing):
+    """meshopt_generateNormals' scheme (tangentspace.cpp, v1.3) with the
+    mesh's own hard edges instead of its crease angle: corners at a vertex
+    share a normal unless a sharp, border or non-manifold edge separates
+    them; that normal sums the face normals weighted by corner angle x the
+    product of the corner's two edges (needles weigh little); then
+    `smoothing` passes pull the two corner groups of every face edge
+    together, weight = alignment^2 (none past 90 deg), step 0.5 per pass.
+    meshopt itself takes only an angle, so Sharp Loops' marks need this.
+    Written as custom split normals; returns False on an empty mesh. Inside
+    relax_once only noted, done at its end."""
+    if _RELAX_LATER:
+        _RELAX_LATER[-1][obj.as_pointer()] = (obj, smoothing)
+        return True
+    me = obj.data
+    nl, np_, ne, nv = len(me.loops), len(me.polygons), len(me.edges), len(me.vertices)
+    if not nl or not np_:
+        return False
+    co = np.empty(nv * 3, np.float64); me.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+    lv = np.empty(nl, np.int64); me.loops.foreach_get("vertex_index", lv)
+    le = np.empty(nl, np.int64); me.loops.foreach_get("edge_index", le)
+    start = np.empty(np_, np.int64); me.polygons.foreach_get("loop_start", start)
+    total = np.empty(np_, np.int64); me.polygons.foreach_get("loop_total", total)
+    sharp = np.zeros(ne, bool)
+    try:
+        me.edges.foreach_get("use_edge_sharp", sharp)
+    except Exception:
+        pass
+    face = np.repeat(np.arange(np_), total)
+    pos_in = np.arange(nl) - start[face]
+    nxt = start[face] + (pos_in + 1) % total[face]
+    prv = start[face] + (pos_in - 1) % total[face]
+    # corner groups: union across soft manifold edges (face normals, the
+    # weighting and the passes: _relax_py / the library; bincount adds in
+    # np.add.at's order, slow on numpy 1.24)
+    edge_faces = np.bincount(le, minlength=ne)
+    soft = (~sharp[le]) & (edge_faces[le] == 2)
+    # a soft edge's two corners (lf < lg), edges in the order of their lf
+    pair = np.flatnonzero(soft)
+    pair = pair[np.argsort(le[pair], kind='stable')].reshape(-1, 2)
+    pair = pair[np.argsort(pair[:, 0], kind='stable')]
+    lf, lg = pair[:, 0], pair[:, 1]
+    # lf runs a->b in its face, lg b->a in the other: a meets next(lg), b meets next(lf)
+    xs = np.stack([lf, nxt[lf]], axis=1).ravel()
+    ys = np.stack([nxt[lg], lg], axis=1).ravel()
+    keep = lv[xs] == lv[ys]
+    group = None
+    if NATIVE_UNION:
+        from . import core_native
+        group = core_native.union_pairs(nl, xs[keep], ys[keep])
+    if group is None:
+        parent = list(range(nl))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for x, y in zip(xs[keep].tolist(), ys[keep].tolist()):
+            rx, ry = find(x), find(y)
+            if rx != ry:
+                parent[rx] = ry
+        group = np.fromiter((find(i) for i in range(nl)), dtype=np.int64, count=nl)
+    loop_normals = None
+    if NATIVE_RELAX and _probe("relax"):
+        from . import core_native
+        loop_normals = core_native.relax_normals(co, lv, nxt, prv, face, np_, group, smoothing,
+                                                 min(int(math.ceil(smoothing)), 10))
+    if loop_normals is None:
+        loop_normals = _relax_py(co, lv, nxt, prv, face, np_, nl, group, smoothing)
+    me.polygons.foreach_set("use_smooth", np.ones(np_, dtype=np.int32))
+    me.normals_split_custom_set(loop_normals)
+    return True
+
+
+NATIVE_RELAX = True     # relax_normals_on_marks' numbers in the library (stands turn it off)
+
+
+def _probe(name):
+    """native_probe's answer for a fast path copying another's arithmetic."""
+    try:
+        from . import native_probe
+    except ImportError:
+        return False
+    return native_probe.passed(name)
+
+
+def _relax_py(co, lv, nxt, prv, face, np_, nl, group, smoothing):
+    """relax_normals_on_marks after its corner groups: the corner normals
+    (nl, 3) float32. The library's lodgen_tools_relax_normals runs the same
+    steps in the same order; change one, change the other."""
+    # face normals from the positions (Newell), not the stored ones
+    p0, p1 = co[lv], co[lv[nxt]]
+    cross = np.stack([(p0[:, 1] - p1[:, 1]) * (p0[:, 2] + p1[:, 2]),
+                      (p0[:, 2] - p1[:, 2]) * (p0[:, 0] + p1[:, 0]),
+                      (p0[:, 0] - p1[:, 0]) * (p0[:, 1] + p1[:, 1])], axis=1)
+    fn = _sum_rows(face, cross, np_)
+    fl = np.linalg.norm(fn, axis=1)
+    fn = fn / np.maximum(fl, 1e-30)[:, None]
+    # angle x edge-length weighting
+    e1 = co[lv[nxt]] - co[lv]
+    e2 = co[lv[prv]] - co[lv]
+    l1 = np.linalg.norm(e1, axis=1); l2 = np.linalg.norm(e2, axis=1)
+    dpl = l1 * l2
+    cosa = np.einsum("ij,ij->i", e1, e2) / np.maximum(dpl, 1e-30)
+    w = np.arccos(np.clip(cosa, -1.0, 1.0)) * dpl
+    w[fl[face] <= 0.0] = 0.0
+    acc = _sum_rows(group, fn[face] * w[:, None], nl)
+    roots = np.unique(group)
+    ln = np.linalg.norm(acc[roots], axis=1)
+    bad = ln <= 1e-30
+    acc[roots] = acc[roots] / np.maximum(ln, 1e-30)[:, None]
+    if bad.any():
+        acc[roots[bad]] = fn[face[roots[bad]]]
+    passes = min(int(math.ceil(smoothing)), 10)
+    ga, gb = group, group[nxt]
+    for k in range(passes):
+        alpha = 0.5 * min(smoothing - k, 1.0)
+        na, nb = acc[ga], acc[gb]
+        dp = np.einsum("ij,ij->i", na, nb)
+        wt = np.where(dp > 0.0, dp * dp, 0.0)
+        d = (nb - na) * wt[:, None]
+        delta = _sum_rows(np.r_[ga, gb], np.r_[d, -d], nl)
+        cnt = np.bincount(np.r_[ga, gb], minlength=nl).astype(np.float64)
+        upd = cnt[roots] > 0
+        r = roots[upd]
+        v = acc[r] + delta[r] * (alpha / cnt[r])[:, None]
+        vl = np.linalg.norm(v, axis=1)
+        acc[r] = np.where(vl[:, None] > 1e-30, v / np.maximum(vl, 1e-30)[:, None], acc[r])
+    return acc[group].astype(np.float32)
+
+
+def apply_normals_mode(obj, normals_mode, smooth_angle, flatten_panels=False, panel_bevel_ratio=0.02, smoothing=1.5, texture_size=0, texture_area_scale=1.0):
+    """Apply the selected Light normal mode after welding and the Decimate finish."""
+    fallback = False
+    if normals_mode == 'RECALC_SMOOTH':
+        fallback = not generate_normals(obj, smooth_angle, smoothing)
+        if fallback:
+            print('[LOD Generator] meshopt_generateNormals is missing from this build - using Auto Smooth instead')
+    if normals_mode == 'RECALC' or fallback:
+        _select_only(obj)
+        me = obj.data
+        me.shade_smooth()
+        me.set_sharp_from_angle(angle=smooth_angle)
+    elif normals_mode == 'RECALC_LOOPS':
+        marker = sharp_loops
+        settings = SimpleNamespace(angle_hi=smooth_angle, texture_size=texture_size, texture_area_scale=texture_area_scale)
+        marker.process_object(obj, settings)
+        if smoothing > 0.0:
+            relax_normals_on_marks(obj, smoothing)
+    if flatten_panels and normals_mode not in {'PRESERVE', 'RECALC_SMOOTH'}:
+        flatten_planar_panels(obj, panel_bevel_ratio)
+
+
+def mesh_tri_count(me):
+    """Triangle count of a freshly built LOD mesh (no caching - unlike the
+    panel's counter in __init__.py, this runs once per generation)."""
+    n_polys = len(me.polygons)
+    if n_polys == 0:
+        return 0
+    totals = np.empty(n_polys, dtype=np.int32)
+    me.polygons.foreach_get("loop_total", totals)
+    return int(np.maximum(totals - 2, 0).sum())
+
+
+DECIMATE_IMPORTANCE_GROUP = "SF_DecimateImportance"
+
+
 def build_decimate_importance_group(obj, importance, lock_threshold=None):
-    """Feed our importance map to Blender's Decimate as a vertex group.
-    Semantics come straight from bmesh_decimate_collapse.cc:
-
-        if (vweights && (w1 == 0.0f || w2 == 0.0f)) goto clear;   // never collapse
-        e_weight = 2.0f - (w1 + w2);
-        cost += edge_length * (e_weight * vweight_factor);
-
-    so LOW weight = expensive = preserved, and weight exactly 0 is a hard
-    lock - the inverse of our 'white = important' convention. We therefore
-    store (1 - importance), and only let it reach a true 0 when the user
-    asked for a hard lock; otherwise a pure-white area would silently
-    become uncollapsible and stall the finish pass."""
+    """Feed the importance map to Blender's Decimate as a vertex group. Per
+    bmesh_decimate_collapse.cc the cost is edge_length * (2 - w1 - w2) and a
+    weight of exactly 0 never collapses - the inverse of 'white = important',
+    so this stores (1 - importance). Zero is only reached when the user asked
+    for the hard lock; otherwise white would stall the finish pass."""
     weights = 1.0 - np.clip(np.asarray(importance, dtype=np.float32), 0.0, 1.0)
     if lock_threshold is not None:
         weights = np.where(importance >= lock_threshold, 0.0, np.maximum(weights, 1e-3))
@@ -1260,19 +2089,10 @@ def build_decimate_importance_group(obj, importance, lock_threshold=None):
 
 
 def decimate_to_target(obj, target_tris, vertex_group=None, vertex_group_factor=1.0):
-    """Finishing pass with Blender's own Decimate (Collapse) for the case
-    where meshoptimizer stops well above the requested triangle count.
-
-    Attribute-aware simplification treats UV/normal/material seams as hard
-    boundaries and gets stuck; the meshopt ways around that (Permissive)
-    collapse ACROSS those seams, which snaps UVs to one side of the seam and
-    smears the texture. Blender's Decimate interpolates UVs along the
-    collapsed edge instead, so pushing the last stretch with it keeps the
-    texture readable at very low polycounts.
-
-    Runs after Merge by Distance on purpose: the welded mesh stores UVs per
-    face-corner, which is what lets Decimate interpolate them. Returns the
-    resulting triangle count."""
+    """Finishing pass with Blender's Decimate (Collapse) for when meshoptimizer
+    stalls above the target, stuck on attribute seams. Permissive and Sloppy
+    collapse across them and smear the texture; Decimate interpolates UVs along
+    the collapsed edge. Needs the mesh already welded."""
     me = obj.data
     current = mesh_tri_count(me)
     if target_tris < 1 or current <= target_tris:
@@ -1300,9 +2120,6 @@ def decimate_to_target(obj, target_tris, vertex_group=None, vertex_group_factor=
     return mesh_tri_count(obj.data)
 
 
-# Above this many distinct positions in one search cell the threshold is
-# comparable to the mesh's own detail, enumerating pairs turns quadratic, and
-# the job goes to merge_by_distance instead.
 _WELD_MAX_CELL = 64
 
 
@@ -1310,11 +2127,29 @@ class WeldTooDense(Exception):
     pass
 
 
+class SimplifyEmpty(Exception):
+    """The simplifier returned no triangles at all. Prune deletes whole
+    disconnected components once the error budget covers them, so a large
+    Target Error can take the last one with it."""
+
+
+NATIVE_WELD = True      # _distance_pairs / the weld's grouping in the library (stands turn it off)
+
+
 def _distance_pairs(pos, threshold):
     """Index pairs closer than threshold, via 8 grids of cell size 2*threshold
     shifted half a cell in each combination of axes. Per axis two close
     coordinates share a cell in at least one of the two offsets, so nothing is
-    missed; a single grid misses any pair straddling a cell edge."""
+    missed; a single grid misses any pair straddling a cell edge. In the
+    library when it has it: the same cells (hash and all), the same
+    distances in pos's own precision, the same pairs."""
+    if NATIVE_WELD and threshold > 0.0 and _probe("weld"):
+        from . import core_native
+        got = core_native.close_pairs(pos, threshold, _WELD_MAX_CELL)
+        if got is not None:
+            if got[0] == 'dense':
+                raise WeldTooDense(f"{got[1]} positions within {threshold} of each other")
+            return got[1]
     cell_size = 2.0 * threshold
     scaled = np.asarray(pos, dtype=np.float64) / cell_size
     found = []
@@ -1385,6 +2220,23 @@ def _union_labels(labels, pairs):
     return renumbered[labels]
 
 
+def _weld_labels(positions, threshold):
+    """weld_position_buffers' grouping in Python: (label per vertex, lowest
+    vertex per label)."""
+    order, starts, group, _ = _position_groups(positions, scale=1e9)
+    rep = order[starts]
+    labels = np.empty(len(positions), dtype=np.int64)
+    labels[order] = group
+    if threshold > 0.0 and len(rep) > 1:
+        pairs = _distance_pairs(positions[rep], float(threshold))
+        if len(pairs):
+            labels = _union_labels(labels, rep[pairs])
+            # Survivor per group is again its lowest index, and the labels come
+            # back renumbered, so first-occurrence order is the new numbering.
+            _, rep = np.unique(labels, return_index=True)
+    return labels, rep
+
+
 def weld_position_buffers(positions, faces, threshold):
     """Merge by Distance on the buffers, before the mesh is built. One vertex
     survives per group of positions within the threshold; corner_attr keeps the
@@ -1395,18 +2247,17 @@ def weld_position_buffers(positions, faces, threshold):
     faces = np.asarray(faces)
     if len(positions) == 0 or len(faces) == 0:
         return None
-    order, starts, group, _ = _position_groups(positions, scale=1e9)
-    rep = order[starts]
-    labels = np.empty(len(positions), dtype=np.int64)
-    labels[order] = group
-
-    if threshold > 0.0 and len(rep) > 1:
-        pairs = _distance_pairs(positions[rep], float(threshold))
-        if len(pairs):
-            labels = _union_labels(labels, rep[pairs])
-            # Survivor per group is again its lowest index, and the labels come
-            # back renumbered, so first-occurrence order is the new numbering.
-            _, rep = np.unique(labels, return_index=True)
+    got = None
+    if NATIVE_WELD and _probe("weld"):
+        from . import core_native
+        got = core_native.weld(positions, threshold, 1e9, _WELD_MAX_CELL)
+        if got is not None and got[0] == 'dense':
+            raise WeldTooDense(f"{got[1]} positions within {float(threshold)} of each other")
+    if got is not None:
+        # _weld_labels' grouping, pairs, union and renumbering in one call
+        _, labels, rep = got
+    else:
+        labels, rep = _weld_labels(positions, threshold)
 
     if len(rep) == len(positions):
         return None
@@ -1414,9 +2265,8 @@ def weld_position_buffers(positions, faces, threshold):
     keep = ((welded[:, 0] != welded[:, 1]) & (welded[:, 1] != welded[:, 2])
             & (welded[:, 0] != welded[:, 2]))
     welded = welded[keep]
-    # A survivor whose only triangles were degenerate is now in none of them:
-    # it would reach the LOD as a loose vertex. Drop those and renumber. rep is
-    # returned too and colors are remapped through it, so both must shrink.
+    # A survivor can appear only in triangles the line above dropped; leaving it
+    # in ships loose vertices. corner_attr is pre-weld numbering, untouched.
     used = np.zeros(len(rep), dtype=bool)
     used[welded.ravel()] = True
     if not used.all():
@@ -1428,87 +2278,13 @@ def weld_position_buffers(positions, faces, threshold):
             faces[keep].ravel().astype(np.uint32), rep)
 
 
-# Recalculate + Smooth is a single checkbox in Light, so its two knobs are
-# constants rather than settings - the values Pro's presets ship with. Crease is
-# in radians: edges meeting sharper than this stay hard.
-SMOOTH_CREASE_ANGLE = math.radians(45.0)
-SMOOTH_RELAX = 1.5
-
-
-def generate_normals(obj, crease_angle=SMOOTH_CREASE_ANGLE, smoothing=SMOOTH_RELAX):
-    """Per-corner normals from meshoptimizer as custom split normals; False
-    when the bundled library lacks the export. Edges above crease_angle stay
-    hard; smoothing is a Laplacian relaxation weighted by normal alignment, so
-    creases survive it. This replaces the source normals rather than adding to
-    them, which is the point on a very aggressive LOD - the source ones no
-    longer match the geometry that is left."""
-    fn = native_build.generate_normals_fn()
-    if fn is None:
-        return False
-    me = obj.data
-    me.calc_loop_triangles()
-    tri_count = len(me.loop_triangles)
-    vert_count = len(me.vertices)
-    if tri_count == 0 or vert_count == 0:
-        return False
-
-    indices = np.empty(tri_count * 3, dtype=np.uint32)
-    me.loop_triangles.foreach_get("vertices", indices)
-    loops = np.empty(tri_count * 3, dtype=np.int32)
-    me.loop_triangles.foreach_get("loops", loops)
-    positions = np.empty(vert_count * 3, dtype=np.float32)
-    me.vertices.foreach_get("co", positions)
-
-    result = np.empty(tri_count * 3 * 3, dtype=np.float32)
-    fn(result.ctypes.data_as(c_float_p),
-       indices.ctypes.data_as(c_uint_p), tri_count * 3,
-       positions.ctypes.data_as(c_float_p), vert_count, 12,
-       ctypes.c_float(crease_angle), ctypes.c_float(smoothing))
-
-    # One normal per triangle corner comes back; Blender wants one per loop.
-    # loop_triangles carries the mapping, so this holds for ngons too.
-    loop_normals = np.zeros((len(me.loops), 3), dtype=np.float32)
-    loop_normals[loops] = result.reshape(-1, 3)
-    # A flat-shaded face ignores custom normals, so make sure none are left.
-    me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), dtype=np.int32))
-    # The array as itself: .tolist() cost 677 MB and 0.7 s on a 4.4M-corner
-    # sculpt for byte-identical normals.
-    me.normals_split_custom_set(loop_normals)
-    return True
-
-
-def merge_by_distance(obj, threshold):
-    """Weld coincident-position vertices back together. Safe for UV seams:
-    Blender stores UV/normals per face-corner (loop), not per vertex, so
-    merging vertices that happen to share a position does not blend or lose
-    their distinct per-loop UV/normal data - it only welds the topology
-    (removes duplicate-position vertices, connects edges properly). Keep the
-    threshold small so it only welds truly-coincident points (seams, or
-    float-precision duplicates) rather than nearby-but-intentionally-separate
-    geometry."""
-    view_layer = bpy.context.view_layer
-    for o in view_layer.objects:
-        o.select_set(o == obj)
-    view_layer.objects.active = obj
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.mesh.remove_doubles(threshold=threshold)
-    bpy.ops.object.mode_set(mode='OBJECT')
-
-
 def drop_loose_verts(obj):
-    """Delete vertices no face uses, and report how many there were.
-
-    Whatever rebuilds the finished mesh can leave them behind: remove_doubles
-    (the Edit Mode weld fallback) and Blender's own Decimate both do. They cost
-    file size and trip up engines that expect every vertex to belong to a
-    triangle.
-
-    use_edges=True is mandatory, not tidiness: by the operator's definition a
-    vertex still held by a wire edge is not loose, so without it the pass finds
-    nothing to remove. Edit Mode rather than bmesh for the same reason
-    merge_by_distance uses it - a bmesh round-trip costs the custom normals.
-    A loose vertex has no corners, so nothing per-corner can change here."""
+    """Blender's Decimate and its remove_doubles both leave vertices no face
+    uses; they ship as dead weight and inflate the vertex count. The Edit Mode
+    operator for the same reason merge_by_distance uses one - a bmesh round trip
+    costs custom split normals. use_edges too, or a vertex still held by a wire
+    edge is not loose by the operator's definition and stays. Returns how many
+    went."""
     me = obj.data
     if not me.polygons or not me.vertices:
         return 0
@@ -1530,168 +2306,42 @@ def drop_loose_verts(obj):
     return n
 
 
+def merge_by_distance(obj, threshold):
+    """Weld on the finished object - the fallback for when
+    weld_position_buffers declines the job as too dense. The Edit Mode operator
+    on purpose: bmesh.ops.remove_doubles and the Weld modifier both damage more
+    of the custom split normals written just before."""
+    view_layer = bpy.context.view_layer
+    for o in view_layer.objects:
+        o.select_set(o == obj)
+    view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.remove_doubles(threshold=threshold)
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
 def deselect_mesh_elements(me):
-    """A freshly built LOD arrives selected, so Edit Mode would open on it
-    that way. Runs last, after the mesh is final.
-
-    Done by dropping the .select_* attributes, which is where the selection
-    lives: absent means nothing is selected, and Blender rebuilds them on
-    demand. The obvious vertices/edges/polygons.foreach_set("select", ...)
-    instead reads a bool array as ints and can fault on a dense mesh.
-
-    The attributes are matched while iterating, never looked up by name:
-    attributes.get(".select_edge") reports the data type of a different
-    attribute in Blender 5.0, and acting on that would be a mistake."""
+    """A freshly built LOD arrives selected. Drops the .select_* attributes,
+    where the selection lives - absent means nothing is selected;
+    foreach_set("select", ...) reads a bool array as ints and can fault on a
+    dense mesh. Matched while iterating, never by name: attributes.get(
+    ".select_edge") reports another attribute's data type in Blender 5.0."""
     doomed = [attr for attr in me.attributes
               if attr.name in {".select_vert", ".select_edge", ".select_poly"}]
     for attr in doomed:
         me.attributes.remove(attr)
 
 
-# A material slot that gave away at least this share of the source and got
-# nothing back is reported. Set against the noise that must NOT be reported:
-# measured on the multi-material car, a grille of 16 triangles is 0.06% and a
-# refraction slot of 4 is 0.016%, while a real loss on the 149k character is
-# 5.7% of the source.
-GONE_SHARE = 0.005
-
-
-def _face_material_indices(me):
-    """Per-face material slot, read off the attribute rather than the polygon
-    collection: material_index has been a generic face attribute since 4.1,
-    and going through MeshPolygon costs 0.0505 s against 0.0069 s on a 505k
-    mesh for identical values. A mesh that was never given materials has no
-    such attribute, and every face is slot 0."""
-    n_poly = len(me.polygons)
-    attr = me.attributes.get("material_index")
-    if attr is not None and len(attr.data) == n_poly:
-        out = np.zeros(n_poly, dtype=np.int32)
-        attr.data.foreach_get("value", out)
-        return out
-    out = np.zeros(n_poly, dtype=np.int32)
-    try:
-        me.polygons.foreach_get("material_index", out)
-    except Exception:
-        pass
-    return out
-
-
-def _slot_triangle_counts(me, slots):
-    """Triangles per material slot on a mesh: foreach_get and one bincount, no
-    Python loop and no triangulation pass.
-
-    A polygon of n corners becomes n-2 triangles, so weighting by
-    loop_total - 2 gives exactly what counting loop_triangles would, without
-    paying for calc_loop_triangles - which used to be the whole cost here,
-    0.005 s on a 25k mesh and growing. Same trick mesh_tri_count uses for the
-    panel.
-
-    On an all-triangle mesh - every LOD this add-on builds, and most scan
-    sources - loop_total is not read at all: three loops per face is the only
-    way len(loops) can be 3 * len(polygons), and that saves another 0.017 s
-    on a 505k mesh."""
-    n_poly = len(me.polygons)
-    if not n_poly:
-        return np.zeros(slots, dtype=np.int64)
-    poly_mat = np.clip(_face_material_indices(me), 0, slots - 1)
-    if len(me.loops) == 3 * n_poly:
-        return np.bincount(poly_mat, minlength=slots).astype(np.int64)
-    loop_total = np.empty(n_poly, dtype=np.int32)
-    me.polygons.foreach_get("loop_total", loop_total)
-    return np.bincount(poly_mat, weights=np.maximum(loop_total - 2, 0),
-                       minlength=slots).astype(np.int64)
-
-
-def material_retention(src_me, lod_me):
-    """How many triangles each material slot handed to simplification, and how
-    many it got back. None unless there are at least two slots in play.
-
-    Counted off the two meshes rather than off the buffers, deliberately. The
-    tempting shortcut is to read a triangle's material from its first corner,
-    on the strength of the invariant build_object_from_buffers states: the
-    dedup key contains the material, so all three corners of a triangle share
-    it. That holds on the way in and NOT on the way out - measured on the
-    multi-material car at Standard/25%, 24403 of 24403 input triangles agree
-    across their corners and only 9943 of 11097 output ones do, because Vertex
-    Update merges vertices and a merged vertex carries one material. Reading
-    the first corner put thousands of triangles in the wrong slot and had the
-    table announce that the car had lost its paint while the LOD was using it.
-
-    Two foreach_gets and two bincounts per mesh: 0.0002 s on 17k triangles."""
-    if src_me is None or lod_me is None:
-        return None
-    slots = max(len(src_me.materials), len(lod_me.materials))
-    if slots < 2:
-        return None
-    return {"gave": _slot_triangle_counts(src_me, slots),
-            "got": _slot_triangle_counts(lod_me, slots)}
-
-
-def materials_gone(retention, materials):
-    """Names of the slots that gave triangles and got none back, above the
-    noise floor. A whole part missing from the LOD is a failure even when the
-    triangle count came out fine, so it has to be said out loud."""
-    if not retention:
-        return []
-    gave, got = retention["gave"], retention["got"]
-    total = float(gave.sum()) or 1.0
-    out = []
-    for slot in range(len(gave)):
-        if gave[slot] and not got[slot] and gave[slot] / total >= GONE_SHARE:
-            mat = materials[slot] if materials and slot < len(materials) else None
-            out.append(mat.name if mat is not None else "slot %d" % slot)
-    return out
-
-
-# A slot that kept this much of its own triangles did not collapse, and is
-# only worth naming when it is at least STUCK_SHARE of the mesh. Pro measured
-# the split: a genuinely locked part comes back at 94.1-100% (eyelashes, brows,
-# hair cards, the flat bottom of a scan), while the slowest slot that is not
-# locked - a car interior - is 65.5%.
-STUCK_KEPT = 0.85
-STUCK_SHARE = 0.02
-
-
-def stuck_materials(retention, materials):
-    """Slots that handed triangles to simplification and got nearly all of
-    them back.
-
-    Returns ([(name, kept, share of the LOD)], share they occupy together).
-    Both figures are kept: the panel names retention on a missed count and
-    share of the result on a level that hit its number.
-
-    The share is what makes this worth reporting: a part that refuses to
-    collapse is paid for by cutting everything else harder, so it can be a
-    small slice of the source and most of the LOD."""
-    if not retention:
-        return [], 0.0
-    gave, got = retention["gave"], retention["got"]
-    total_src = float(gave.sum()) or 1.0
-    total_lod = float(got.sum()) or 1.0
-    names, lod_tris = [], 0
-    for slot in range(len(gave)):
-        if not gave[slot] or not got[slot]:
-            continue
-        if got[slot] / float(gave[slot]) < STUCK_KEPT:
-            continue
-        if gave[slot] / total_src < STUCK_SHARE:
-            continue
-        mat = materials[slot] if materials and slot < len(materials) else None
-        names.append((mat.name if mat is not None else "slot %d" % slot,
-                      got[slot] / float(gave[slot]),
-                      got[slot] / total_lod))
-        lod_tris += int(got[slot])
-    # Biggest share of the result first: the panel prints only the top few.
-    names.sort(key=lambda row: row[2], reverse=True)
-    return names, lod_tris / total_lod
-
-
 def build_object_from_buffers(name, collections, positions, faces, normals=None, uvs=None,
                                materials=None, mat_ids=None, uv_info=None,
                                colors=None, color_info=None, corner_attr=None,
                                notes=None):
-    """notes gets ('normals_failed', None) when Blender refuses the custom
-    normals."""
+    """positions and colors are indexed by the mesh's own vertices; normals,
+    uvs and mat_ids by corner_attr, which after weld_position_buffers is no
+    longer the same numbering. Without it the two coincide, as they do
+    straight out of compact_after_simplify. notes gets 'normals_failed' when
+    the custom normals are refused."""
     mesh = bpy.data.meshes.new(name)
     # An exception past this point would leave a mesh with no users in the
     # file until the next save purges it.
@@ -1711,10 +2361,9 @@ def build_object_from_buffers(name, collections, positions, faces, normals=None,
 def _fill_mesh_from_buffers(mesh, name, positions, faces, normals, uvs,
                             materials, mat_ids, uv_info, colors, color_info,
                             corner_attr, notes):
-    # Filled through foreach_set rather than from_pydata: the latter needs the
-    # buffers as Python lists, which on a multi-million-triangle LOD costs more
-    # than everything else here put together. Triangles only, so the polygon
-    # offsets are a fixed stride of 3.
+    # foreach_set, not from_pydata: the latter needs the buffers as Python
+    # lists, which on a multi-million-triangle LOD costs more than everything
+    # else here. Triangles only, so the polygon offsets are a stride of 3.
     n_loops = len(faces) * 3
     mesh.vertices.add(len(positions))
     mesh.loops.add(n_loops)
@@ -1748,7 +2397,9 @@ def _fill_mesh_from_buffers(mesh, name, positions, faces, normals, uvs,
         for layer_name, col in plan:
             uv_layer = mesh.uv_layers.new(name=layer_name)
             if col is None:
-                continue          # stays on Blender's fill, as the source was
+                flat = np.tile(_DEFAULT_QUAD_UV[:3], (len(mesh.polygons), 1))
+                uv_layer.uv.foreach_set("vector", flat.ravel())
+                continue
             flat = np.ascontiguousarray(uvs[corner_vert, 2 * col:2 * col + 2],
                                         dtype=np.float32)
             uv_layer.uv.foreach_set("vector", flat.ravel())
@@ -1793,27 +2444,67 @@ def _fill_mesh_from_buffers(mesh, name, positions, faces, normals, uvs,
                     np.ascontiguousarray(normals, dtype=np.float32))
         except Exception as exc:
             # Every face is already smooth, so the LOD comes out fully smooth.
-            # Reported, not patched over: the user picks what replaces them.
+            # Reported, not patched over: another Normals mode is the fix.
             print(f"[LOD Generator] {name}: custom normals could not be "
                   f"written, the LOD is fully smooth: {exc}")
             if notes is not None:
-                notes.append(("normals_failed", None))
+                notes.append('normals_failed')
 
     if materials:
         for mat in materials:
             mesh.materials.append(mat)
 
     if mat_ids is not None and len(mesh.materials) > 1:
-        # All 3 corners of a surviving triangle share the same material ID by
-        # construction (mesh_to_attribute_buffers bakes it into the vertex
-        # dedup key), so the first vertex's ID is authoritative.
-        per_face = np.asarray(mat_ids, dtype=np.int32)[corner_vert.reshape(-1, 3)[:, 0]]
+        # With attributes the 3 corners always agree - mesh_to_attribute_buffers
+        # bakes the material into the vertex dedup key - and this reduces to
+        # reading corner 0. Without them the IDs come from
+        # dominant_material_per_vertex and a triangle straddling a material
+        # boundary can disagree, so 2 out of 3 wins.
+        tri = np.asarray(mat_ids, dtype=np.int32)[corner_vert.reshape(-1, 3)]
+        per_face = np.where(
+            tri[:, 1] == tri[:, 2], tri[:, 1], tri[:, 0])
         mesh.polygons.foreach_set(
             "material_index", np.clip(per_face, 0, len(mesh.materials) - 1))
 
 
-# Past this much uncertainty (see shape_loss) the volume is not a measurement
-# any more and is dropped outright rather than reported with a caveat.
+def _target_index_count(index_count, ratio, target_tris):
+    """The simplifier takes an index count, so both UI input modes land on one
+    number: an absolute triangle target when set, else the ratio against the
+    source. Rounded down to whole triangles, and clamped to the buffer -
+    meshopt_simplify* requires target_index_count <= index_count and asserts
+    otherwise."""
+    count = int(target_tris) * 3 if target_tris else int(index_count * ratio)
+    count = max(3, count)
+    count -= count % 3
+    return min(count, index_count)
+
+
+def material_retention(src_mat, src_corners, lod_mat, lod_corners, materials):
+    """Per material, triangles fed to the simplifier against triangles that
+    came out. Every array is already in hand, so this is two bincounts and no
+    scan. Majority of the three corners, the same rule build_object_from_buffers
+    writes material_index by - taking corner 0 would count a triangle straddling
+    a boundary under different materials on the two sides. None when there is
+    nothing to compare: one material, or a path that built its own vertices."""
+    if src_mat is None or lod_mat is None or not materials or len(materials) < 2:
+        return None
+    n = len(materials)
+
+    def per_material(mat, corners):
+        tri = np.asarray(mat, dtype=np.int64)[
+            np.asarray(corners, dtype=np.int64).reshape(-1, 3)]
+        face = np.where(tri[:, 1] == tri[:, 2], tri[:, 1], tri[:, 0])
+        return np.bincount(np.clip(face, 0, n - 1), minlength=n)
+
+    try:
+        fed = per_material(src_mat, src_corners)
+        out = per_material(lod_mat, lod_corners)
+    except (IndexError, ValueError):
+        return None
+    return [(materials[i].name if materials[i] is not None else "",
+             int(fed[i]), int(out[i])) for i in range(n) if fed[i]]
+
+
 VOLUME_UNCERTAIN_MAX = 0.5
 
 
@@ -1823,8 +2514,9 @@ def shape_extent(positions, indices, chunk=1 << 19):
     (1/6)*sum(v0 . v1xv2), taken about the origin; shape_loss moves it. float64
     throughout: the tetrahedra cancel against each other, and in float32 that
     cancellation eats four digits at a million triangles. Chunked to cap the
-    temporaries at ~50 MB whatever the mesh. Pro measured 280 ms at 1.5M
-    triangles, against seconds for the collapse it sits next to."""
+    temporaries at ~50 MB no matter how big the mesh is. Measured 280 ms at
+    1.5M triangles, against seconds for the collapse it sits next to; the LOD
+    side of the comparison is small by definition and costs nothing."""
     tri = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
     if tri.shape[0] == 0:
         return None
@@ -1846,8 +2538,10 @@ def shape_extent(positions, indices, chunk=1 << 19):
             hi = np.maximum(hi, arr.max(axis=0))
     return {"volume": vol6 / 6.0,          # signed, about the origin
             # Vector area: zero on a closed surface, and also on an open one
-            # whose boundaries cancel. Exactly when it is zero the volume
-            # stops depending on where the origin is.
+            # whose boundaries cancel - a capless tube's two rings face
+            # opposite ways. That is not a bug in the test, it is the property
+            # actually wanted here: it is exactly when this is zero that the
+            # volume stops depending on where the origin is.
             "vec": vec2 / 2.0,
             "area": area2 / 2.0,
             "centre": (lo + hi) / 2.0,
@@ -1857,28 +2551,34 @@ def shape_extent(positions, indices, chunk=1 << 19):
 
 def volume_about(m, origin):
     """The same surface's volume measured about another point. Translating by
-    o turns 6V into 6V - o.(2*vec), so no second pass over the mesh is needed.
+    o turns 6V into 6V - o.sum(face normals), which is 6V - o.(2*vec) - so no
+    second pass over the mesh is needed, only the two numbers already in hand.
     Zero correction on a closed surface, where vec is zero."""
     return m["volume"] - float(np.dot(origin, m["vec"])) / 3.0
 
 
 def shape_loss(src, lod):
     """What the collapse cost the shape rather than the count: the LOD against
-    the buffer the simplifier was handed. The bounding box sees only the
-    extreme points, and those are what the error metric protects first; volume
-    sees everything between them, which is where a section caving in shows.
+    the buffer the simplifier was actually handed - so a Voxel Remesh basis is
+    the basis, the same rule material_retention follows. The bounding box only
+    ever sees the extreme points, and those are exactly what the error metric
+    protects first; volume sees everything between them, which is where a
+    section caving in actually shows.
 
-    Both volumes are taken about the source's bounding-box centre, which is
-    what makes the number usable on open meshes. The origin term cancels out
-    of the difference as far as the two vector areas agree, so an open
-    boundary costs precision, not validity: moving the reference point by up
-    to half the diagonal would swing the difference by
-    |diag/2 . (vec_src - vec_lod)|/3, and that over the source volume is
-    'uncertainty' - an error bar on 'volume'. Near zero whenever the boundary
-    held.
+    Both volumes are taken about the SOURCE's bounding-box centre, which is
+    what makes the number usable on the open meshes every real asset is made
+    of. The origin term cancels out of the difference exactly as far as the
+    two vector areas agree, so what an open boundary costs is not validity but
+    precision: moving the reference point by up to half the diagonal would
+    swing the difference by |diag/2 . (vec_src - vec_lod)|/3, and that over
+    the source volume is 'uncertainty' - a relative error bar on 'volume',
+    returned rather than turned into a yes/no. It is near zero whenever the
+    boundary held, which with Lock Open Edges on is most of the time.
 
-    Volume is dropped on a shell too thin for it to mean anything, and when
-    the error bar is so wide the number says nothing. Purely diagnostic."""
+    Volume is dropped in two cases only: a shell too thin for it to mean
+    anything, where a flat card scores near zero and the ratio is noise, and
+    an error bar so wide the number says nothing. Purely diagnostic; nothing
+    downstream changes because of it."""
     if not src or not lod:
         return None
     axis = 0.0
@@ -1898,68 +2598,59 @@ def shape_loss(src, lod):
             volume = 1.0 - v_lod / v_src
     return {"axis": axis, "volume": volume, "uncertainty": uncertainty,
             # Console only: how far the open boundary travelled, as a share of
-            # the source's area.
+            # the source's area. uncertainty is this scaled by the geometry.
             "boundary": moved / src["area"] if src["area"] > 0.0 else 0.0,
             "thin": thin}
 
 
-def simplify_object(context, src, ratio, target_error, options, use_attributes,
-                     normal_weight, uv_weight, name, do_merge, merge_threshold,
-                     use_vertex_update=False, protect_uv_seams=False,
-                     protect_material_borders=False,
-                     use_vcolor_importance=False, importance_weight=0.5,
-                     preprune_threshold=0.0, use_multi_uv=False,
-                     use_decimate_finish=False, importance_source='VCOLOR',
-                     importance_vgroup="", use_smooth_normals=False,
-                     smooth_crease_angle=SMOOTH_CREASE_ANGLE,
-                     skip_unwrapped_uv=False, drop_duplicates=False,
-                     gpu_order=False, source_scan=None,
-                     preprune_budget=1.0, retarget_steps=0, target_tris=0,
-                     check_shape=True):
-    # Codes, not sentences: the panel turns them into fixed phrases so each one
-    # is translated on its own, and only a finished level knows which of them
-    # happened - the Mode can switch a pass on behind the user's back.
+def removed_slots(materials, level):
+    """Material slots whose material is marked to leave the LOD at this level
+    or an earlier one (Material.lodgen_remove_from, set in the panel)."""
+    out = []
+    for k, mat in enumerate(materials):
+        when = getattr(mat, "lodgen_light_remove_from", 'KEEP') if mat is not None else 'KEEP'
+        if when != 'KEEP' and level >= int(when):
+            out.append(k)
+    return out
+
+
+_SOURCE_MEMO = None
+
+
+def _copy_tree(x, memo):
+    """x with every numpy array in it copied, an array held twice copied
+    once; lists, tuples and dicts rebuilt, anything else (IDs, numbers) kept."""
+    if isinstance(x, np.ndarray):
+        got = memo.get(id(x))
+        if got is None:
+            got = memo[id(x)] = x.copy()
+        return got
+    if type(x) is list:
+        return [_copy_tree(v, memo) for v in x]
+    if type(x) is tuple:
+        return tuple(_copy_tree(v, memo) for v in x)
+    if type(x) is dict:
+        return {k: _copy_tree(v, memo) for k, v in x.items()}
+    return x
+
+
+def _read_core(context, src, source_scan, say, use_attributes, use_multi_uv, use_vcolor_importance, importance_source, importance_vgroup, skip_unwrapped_uv):
+    """Read evaluated positions, attributes, materials and the importance-mask group."""
+    mask_group = importance_vgroup if use_vcolor_importance and importance_source == 'VGROUP' else ''
     notes = []
-    # Counted while the evaluated mesh is alive; to_mesh_clear() runs in the
-    # finally below, so nothing after it may touch `me`.
-    src_slot_tris = None
-    n_slots = 0
-    # Basis of the shape check, taken where the simplifier itself starts.
-    src_shape = None
+    want_weights = bool(mask_group)
     eval_obj = None
     try:
         eval_obj, me = get_evaluated_mesh(context, src)
-        # The scan the operator took on lod_0. Both checks are whole-mesh
-        # passes costing seconds at a million triangles, so every LOD after the
-        # first reads them instead of repeating them. The operator scanned
-        # this same object evaluated the same way this press, so the name is
-        # enough; anything else is checked by fingerprint - counts alone let a
-        # modifier that moves vertices or writes UVs pass.
         me.calc_loop_triangles()
-        if (source_scan is not None
-                and source_scan.get("evaluated_as") != src.name
-                and source_scan.get("fingerprint") != mesh_fingerprint(me)):
+        evaluated_as = (src.name, False, False)
+        if source_scan is not None and source_scan.get('evaluated_as') != evaluated_as and (source_scan.get('fingerprint') != mesh_fingerprint(me)):
             source_scan = None
-        dup_keep = source_scan.get("keep") if source_scan else None
-        unwrapped_names = source_scan.get("unwrapped") if source_scan else None
-        if source_scan and source_scan.get("no_duplicates"):
-            drop_duplicates = False
-        # Set when duplicate triangles were dropped: 'before' and the
-        # percentage must still be reported against the source, not the
-        # shrunken buffer.
-        source_index_count = None
-        new_mat_ids = None
-        new_colors = None
+        dup_keep = source_scan.get('keep') if source_scan else None
+        unwrapped_names = source_scan.get('unwrapped') if source_scan else None
+        no_duplicates = bool(source_scan and source_scan.get('no_duplicates'))
         uv_info = None
         color_info = None
-        # Materials must come from the evaluated object/mesh - the same data
-        # mat_ids are read from. src.data.materials misses materials that are
-        # linked to the OBJECT (material slots, e.g. on Alt+D instances) or
-        # that appear only after evaluation (geometry nodes instancing).
-        # MaterialSlot.material resolves the Object-vs-Data link itself;
-        # None entries are kept so material_index values stay aligned. The
-        # evaluated object hands out evaluated copies of the datablocks -
-        # take .original, a persistent mesh must not reference evaluated IDs.
         slots = eval_obj.material_slots
         materials = []
         for slot_i in range(max(len(me.materials), len(slots))):
@@ -1969,438 +2660,1079 @@ def simplify_object(context, src, ratio, target_error, options, use_attributes,
             elif slot_i < len(me.materials):
                 mat = me.materials[slot_i]
             materials.append(mat.original if mat is not None else None)
-        n_slots = max(len(materials), len(me.materials))
-        if n_slots > 1:
-            src_slot_tris = _slot_triangle_counts(me, n_slots)
-        # The group is picked by name, never guessed, so on a rigged mesh the
-        # bone weight groups are simply left alone.
+        weights = read_all_vertex_weights(eval_obj, me, (mask_group,)) if want_weights else None
+        src_vert = None
         vgroup_weights = None
-        if use_attributes and use_vcolor_importance and importance_source == 'VGROUP':
-            vgroup_weights = read_vertex_group_weights(eval_obj, me, importance_vgroup)
-            # No weight anywhere is no mask: an empty group reads back as zeros.
-            if vgroup_weights is not None and not vgroup_weights.any():
+        if use_attributes and use_vcolor_importance and (importance_source == 'VGROUP'):
+            if want_weights:
+                vgroup_weights = None if weights is None else column_from_weights(weights, importance_vgroup, len(me.vertices))
+            if vgroup_weights is not None and (not vgroup_weights.any()):
                 vgroup_weights = None
             if vgroup_weights is None:
-                notes.append(("mask_group", importance_vgroup))
-                state = ("is empty" if importance_vgroup in src.vertex_groups
-                         else "not found")
-                print(f"[LOD Generator] Importance vertex group "
-                      f"'{importance_vgroup}' {state} on {src.name} - "
-                      f"simplifying without an importance mask.")
-                # Off for the level: without weights mesh_to_attribute_buffers
-                # falls back to the colour layer, and the mask followed colours.
+                state = 'is empty' if importance_vgroup in src.vertex_groups else 'not found'
+                say(f"[LOD Generator] Importance vertex group '{importance_vgroup}' {state} on {src.name} - simplifying without an importance mask.")
+                notes.append('mask_missing')
                 use_vcolor_importance = False
-        # Flat faces plus custom normals is what an FBX/OBJ import usually
-        # produces, and the dedup key cannot survive it - see the function.
         if use_attributes and repack_flat_custom_normals(me):
-            print(f"[LOD Generator] {src.name} is flat-shaded and carries custom "
-                  f"split normals - re-packing them on the working copy so the "
-                  f"vertex dedup can merge (the source itself is not touched)")
-
-        # A fully flat source carries no normal information the geometry does
-        # not already have, so it neither enters the dedup key nor comes back
-        # out as custom split normals - the LOD stays flat, like the source.
+            say(f'[LOD Generator] {src.name} is flat-shaded and carries custom split normals - re-packing them on the working copy so the vertex dedup can merge (the source itself is not touched)')
         flat_source = use_attributes and source_is_flat_shaded(me)
-        if flat_source:
-            # Nor the error metric. Without the key splitting them, a vertex
-            # keeps whichever corner's face normal came first, so weighting it
-            # makes meshopt protect noise and spend the budget on slivers.
-            normal_weight = 0.0
+        normals = uvs = mat_ids = importance = colors = colors_arg = None
+        has_color = has_uv = False
+        vert_mat = material_seams = None
         if use_attributes:
-            # Every production source in the test set with more than one
-            # material also has more than one UV map, so this is not an edge
-            # case - it is the default on real assets.
+            positions, normals, uvs, indices, uv_info, mat_ids, importance, has_color, colors, color_info, src_vert = mesh_to_attribute_buffers(me, use_multi_uv, vgroup_weights, key_normals=not flat_source, skip_unwrapped_uv=skip_unwrapped_uv, unwrapped_uv_names=unwrapped_names, own_normals=None)
+            has_uv = bool(uv_info['names'])
             if not use_multi_uv and len(me.uv_layers) > 1:
-                notes.append(("uv_dropped", len(me.uv_layers) - 1))
-            (positions, normals, uvs, indices, uv_info, mat_ids,
-             importance, has_color, colors, color_info) = mesh_to_attribute_buffers(
-                me, use_multi_uv, vgroup_weights, key_normals=not flat_source,
-                skip_unwrapped_uv=skip_unwrapped_uv,
-                unwrapped_uv_names=unwrapped_names)
-            has_uv = bool(uv_info["names"])
-            colors_arg = colors if color_info["names"] else None
-            # Percentage and reported 'before' stay against the source, so
-            # dropping duplicates below does not quietly shrink either.
-            target_index_count = _target_index_count(len(indices), ratio, target_tris)
-            if drop_duplicates:
-                indices, dropped = drop_duplicate_faces(positions, indices,
-                                                        keep=dup_keep)
-                if dropped:
-                    source_index_count = len(indices) + dropped * 3
-                    target_index_count = min(target_index_count, len(indices))
-                    print(f"[LOD Generator] {src.name}: dropped {dropped} "
-                          f"duplicated triangles before simplifying")
-
-            imp_arg = importance if (use_vcolor_importance and has_color) else None
-            imp_w = importance_weight if (use_vcolor_importance and has_color) else 0.0
-            # The missing-vertex-group case already reported itself above; say
-            # so for a missing colour layer too, or the mask just does nothing.
-            if use_vcolor_importance and not has_color and importance_source == 'VCOLOR':
-                print(f"[LOD Generator] Importance mask is set to Vertex Color "
-                      f"but {src.name} has no color attribute - simplifying "
-                      f"without an importance mask.")
-
-            # Needs Permissive: classifyVertices only reads the Protect bit
-            # inside its `options & meshopt_SimplifyPermissive` branch, so
-            # without it the array is a no-op.
-            seam_lock = None
-            if ((protect_uv_seams or protect_material_borders)
-                    and (options & native_build.MESHOPT_PERMISSIVE)):
-                seam_lock = build_seam_protect_lock(
-                    positions, uvs, has_uv, mat_ids,
-                    protect_uv=protect_uv_seams,
-                    protect_material=protect_material_borders)
-
-            # The mask's teeth. The attribute channel charges only where the
-            # value changes, so on its own it measures as noise.
-            priority_arr = None
-            if imp_arg is not None:
-                priority_arr = build_importance_priority(importance, importance_weight)
-
-            vertex_lock = None
-            for part in (seam_lock, priority_arr):
-                if part is None:
-                    continue
-                vertex_lock = part if vertex_lock is None else (vertex_lock | part)
-
-            if preprune_threshold > 0.0:
-                indices, used_thr, removed = apply_preprune(
-                    positions, indices, preprune_threshold, preprune_budget)
-                if removed:
-                    note = ("" if used_thr == preprune_threshold else
-                            f" (threshold backed off to {used_thr:.4f})")
-                    print(f"[LOD Generator] {src.name}: Pre-prune removed "
-                          f"{removed} triangles{note}")
-                    # Same clamp the duplicate drop above needs, and for the
-                    # same reason: the target was computed against the source,
-                    # and meshopt_simplify requires target <= index_count. A
-                    # pre-prune that takes more than the LOD asked to keep would
-                    # otherwise hand the library a target it asserts on.
-                    target_index_count = min(target_index_count, len(indices))
-                    # The count the report calls "before": the target was
-                    # computed against the source, so the source is what has to
-                    # be reported, not what is left after this pass. Skipped if
-                    # the duplicate drop above already put the real number
-                    # there - it runs first and its count is the true source.
-                    if source_index_count is None:
-                        source_index_count = len(indices) + removed * 3
-            # After the duplicate drop and the pre-prune, so neither is billed
-            # to the collapse.
-            if check_shape:
-                src_shape = shape_extent(positions, indices)
-            options = apply_sparse_option(options, positions, indices)
-
-            if use_vertex_update:
-                # This call also returns moved positions/normals/UVs, and
-                # simplify_to_target only carries the index buffer, so each
-                # pass parks its extras under the length it produced.
-                held = {}
-
-                def _update_call(err):
-                    up, simp, un, uu, res = native_simplify_with_update(
-                        positions, normals, uvs, has_uv, indices,
-                        target_index_count, err, options,
-                        normal_weight, uv_weight, vertex_lock=vertex_lock,
-                        importance=imp_arg, importance_weight=imp_w)
-                    held[len(simp)] = (up, un, uu)
-                    return simp, res
-
-                simplified, result_error, used_err, extra = simplify_to_target(
-                    _update_call, target_index_count, target_error,
-                    steps=retarget_steps)
-                upd_pos, upd_norm, upd_uv = held[len(simplified)]
-                if extra:
-                    print(f"[LOD Generator] {src.name}: overshot the target, "
-                          f"Target Error lowered to {used_err:.4f} in {extra} "
-                          f"pass(es)")
-                (new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors,
-                 new_importance) = compact_after_simplify(
-                    upd_pos, simplified, upd_norm, upd_uv if has_uv else None, mat_ids,
-                    colors_arg, imp_arg)
-            else:
-                simplified, result_error, used_err, extra = simplify_to_target(
-                    lambda err: native_simplify_attributes(
-                        positions, normals, uvs, has_uv, indices,
-                        target_index_count, err, options,
-                        normal_weight, uv_weight, vertex_lock=vertex_lock,
-                        importance=imp_arg, importance_weight=imp_w),
-                    target_index_count, target_error, steps=retarget_steps)
-                if extra:
-                    print(f"[LOD Generator] {src.name}: overshot the target, "
-                          f"Target Error lowered to {used_err:.4f} in {extra} "
-                          f"pass(es)")
-                (new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors,
-                 new_importance) = compact_after_simplify(
-                    positions, simplified, normals, uvs if has_uv else None, mat_ids,
-                    colors_arg, imp_arg)
+                notes.append('uv_dropped')
+            colors_arg = colors if color_info['names'] else None
         else:
             positions, indices = mesh_to_position_buffers(me)
-            target_index_count = _target_index_count(len(indices), ratio, target_tris)
-            if preprune_threshold > 0.0:
-                indices, used_thr, removed = apply_preprune(
-                    positions, indices, preprune_threshold, preprune_budget)
-                if removed:
-                    note = ("" if used_thr == preprune_threshold else
-                            f" (threshold backed off to {used_thr:.4f})")
-                    print(f"[LOD Generator] {src.name}: Pre-prune removed "
-                          f"{removed} triangles{note}")
-                    # See the same clamp on the attribute path above.
-                    target_index_count = min(target_index_count, len(indices))
-                    # The count the report calls "before": the target was
-                    # computed against the source, so the source is what has to
-                    # be reported, not what is left after this pass. Skipped if
-                    # the duplicate drop above already put the real number
-                    # there - it runs first and its count is the true source.
-                    if source_index_count is None:
-                        source_index_count = len(indices) + removed * 3
-            if check_shape:
-                src_shape = shape_extent(positions, indices)
-            options = apply_sparse_option(options, positions, indices)
-            simplified, result_error = native_simplify_positions(
-                positions, indices, target_index_count, target_error, options)
-            (new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors,
-             new_importance) = compact_after_simplify(positions, simplified)
+            src_vert = np.arange(len(positions), dtype=np.int64)
+            vert_mat, material_seams = dominant_material_per_vertex(me, with_boundaries=True)
+        tri_mat = None
+        if any((getattr(m, 'lodgen_light_remove_from', 'KEEP') != 'KEEP' for m in materials if m is not None)):
+            tri_poly = np.empty(len(me.loop_triangles), dtype=np.int32)
+            me.loop_triangles.foreach_get('polygon_index', tri_poly)
+            poly_mat = np.zeros(len(me.polygons), dtype=np.int32)
+            me.polygons.foreach_get('material_index', poly_mat)
+            tri_mat = np.minimum(poly_mat[tri_poly], len(materials) - 1)
     finally:
-        # Opened before the evaluation: an error there or in the scan check
-        # would otherwise leave the temporary mesh behind.
         if eval_obj is not None:
             eval_obj.to_mesh_clear()
+    return dict(notes=notes, materials=materials, weights=weights, use_vcolor_importance=use_vcolor_importance, flat_source=flat_source, positions=positions, normals=normals, uvs=uvs, indices=indices, uv_info=uv_info, mat_ids=mat_ids, importance=importance, has_color=has_color, colors=colors, color_info=color_info, colors_arg=colors_arg, has_uv=has_uv, src_vert=src_vert, vert_mat=vert_mat, material_seams=material_seams, dup_keep=dup_keep, no_duplicates=no_duplicates, tri_mat=tri_mat, use_attributes=use_attributes, importance_source=importance_source)
 
-    # On the buffers, not on the built object: the mesh is born welded, so the
-    # custom normals below are written against topology that no longer moves.
-    # merge_on_object is the fallback for the one case the buffer weld
-    # declines - geometry too dense for its threshold.
+
+def _read_level(core, src, level, drop_duplicates, snap_tol, fill_tiny_holes, fill_holes_span, say):
+    """Remove marked materials and duplicate faces, snap seams and fill small holes."""
+    positions, indices = (core['positions'], core['indices'])
+    materials, dup_keep, tri_mat = (core['materials'], core['dup_keep'], core['tri_mat'])
+    use_attributes, has_color = (core['use_attributes'], core['has_color'])
+    use_vcolor_importance = core['use_vcolor_importance']
+    importance_source = core['importance_source']
+    notes = core['notes']
+    drop_snapped = drop_duplicates
+    if core['no_duplicates']:
+        drop_duplicates = False
+    source_len = len(indices)
+    dropped = removed = 0
+    gone = removed_slots(materials, level) if level else []
+    if gone:
+        out = np.isin(tri_mat, gone)
+        if out.any():
+            removed = int(out.sum())
+            indices = indices.reshape(-1, 3)[~out].reshape(-1)
+            if dup_keep is not None and len(dup_keep) == len(out):
+                dup_keep = dup_keep[~out]
+            say(f'[LOD Generator] {src.name}: {removed} triangles of removed materials taken out before simplifying')
+    if drop_duplicates:
+        indices, dropped = drop_duplicate_faces(positions, indices, keep=dup_keep)
+        if dropped:
+            say(f'[LOD Generator] {src.name}: dropped {dropped} duplicated triangles before simplifying')
+    if snap_tol > 0.0 and len(indices):
+        positions, snapped = snap_near_seams(positions, indices, snap_tol)
+        if snapped:
+            say(f'[LOD Generator] {src.name}: {snapped} vertices of seams stitched closer than Merge Threshold joined before simplifying')
+        if snapped and drop_snapped:
+            indices, again = drop_duplicate_faces(positions, indices, same_winding=True)
+            if again:
+                dropped += again
+                say(f'[LOD Generator] {src.name}: dropped {again} triangles the seam snap made duplicates')
+    if fill_tiny_holes:
+        before = len(indices)
+        indices, filled = fill_small_holes(positions, indices, fill_holes_span)
+        if filled:
+            source_len += len(indices) - before
+            say(f'[LOD Generator] {src.name}: {filled} holes filled before simplifying')
+    if use_attributes:
+        if use_vcolor_importance and (not has_color) and (importance_source == 'VCOLOR'):
+            say(f'[LOD Generator] Importance mask is set to Vertex Color but {src.name} has no color attribute - simplifying without an importance mask.')
+    out = _level_base(core)
+    out.update(positions=positions, indices=indices, source_len=source_len, dropped=dropped, removed=removed, notes=notes)
+    return out
+
+
+def _level_base(core):
+    """_read_level's fields before the level's own: the core's, less what
+    only the level reads."""
+    return {k: v for k, v in core.items()
+            if k not in ("dup_keep", "no_duplicates", "tri_mat", "use_attributes",
+                         "importance_source")}
+
+
+def _finish_lod(context, src, name, finish, *, positions, indices, new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors, new_importance, src_vert, old_mat, source_index_count, materials, uv_info, color_info, notes, weights, flat_source, src_shape, target_index_count):
+    """Build a LOD from simplified buffers, then weld, shade and check its shape."""
+    do_merge, merge_threshold = (finish.do_merge, finish.merge_threshold)
+    use_decimate_finish = finish.use_decimate_finish
+    gpu_optimize = finish.gpu_optimize
+    normals_mode = finish.normals_mode
+    importance_weight = finish.importance_weight
+    if getattr(finish, 'fill_new_holes', False) and new_faces.shape[0]:
+        try:
+            flat = new_faces.reshape(-1).astype(np.uint32)
+            flat, opened = fill_new_holes(positions, indices, new_pos, flat)
+            if opened:
+                new_faces = flat.reshape(-1, 3).astype(new_faces.dtype)
+                print(f'[LOD Generator] {name}: {opened} holes opened by simplification filled')
+        except Exception as exc:
+            print(f'[LOD Generator] {name}: new-hole fill failed: {exc}')
     corner_attr = None
     merge_on_object = False
-    if do_merge and new_faces.shape[0]:
+    if do_merge:
         try:
             welded = weld_position_buffers(new_pos, new_faces, merge_threshold)
         except Exception as exc:
-            print(f"[LOD Generator] Buffer weld gave up on {name} ({exc}) - "
-                  f"welding with the Edit Mode operator instead")
-            welded, merge_on_object = None, True
-        if welded is not None:
+            print(f'[LOD Generator] Buffer weld gave up on {name} ({exc}) - welding with the Edit Mode operator instead')
+            welded, merge_on_object = (None, True)
+        if welded is not None and len(welded[1]):
             new_pos, new_faces, corner_attr, weld_rep = welded
             if new_colors is not None:
                 new_colors = new_colors[weld_rep]
             if new_importance is not None:
                 new_importance = new_importance[weld_rep]
-
-    # On the buffers while they are still ours, which costs almost nothing.
-    # When something below rebuilds the mesh - the Edit Mode weld fallback or
-    # the Decimate finish - the ordering is redone on the finished object
-    # instead, at the end of this function.
-    rebuilt_after = merge_on_object or use_decimate_finish
-    # The mark is a claim about the mesh: set only when the order really
-    # changed. gpu_optimize_buffers hands the buffers back untouched on a
-    # library without the calls.
+            if src_vert is not None:
+                src_vert = src_vert[weld_rep]
+    copies_loose = False
+    if getattr(finish, 'drop_copies', False) and new_faces.shape[0]:
+        try:
+            pos_key = None if corner_attr is not None else _position_ids(new_pos)
+            new_faces, corner_attr, copies = drop_lod_copies(new_faces, corner_attr, new_mat_ids, pos_id=pos_key)
+            if copies:
+                copies_loose = pos_key is not None
+                print(f'[LOD Generator] {name}: {copies} triangles the collapse laid onto another of the same material dropped')
+        except Exception as exc:
+            print(f'[LOD Generator] {name}: copy drop failed: {exc}')
+    rebuilt_after = merge_on_object or use_decimate_finish or copies_loose
     gpu_done = False
-    if gpu_order and not rebuilt_after:
+    if gpu_optimize and (not rebuilt_after):
         if not native_build.has_gpu_optimize():
-            print(f"[LOD Generator] GPU order skipped on {name}: this "
-                  f"meshoptimizer build has no reordering calls")
+            print(f'[LOD Generator] GPU order skipped on {name}: this meshoptimizer build has no reordering calls')
         else:
             try:
-                (new_pos, new_faces, corner_attr, new_colors,
-                 new_importance) = gpu_optimize_buffers(
-                    new_pos, new_faces, corner_attr, new_colors,
-                    importance=new_importance)
+                new_pos, new_faces, corner_attr, new_colors, src_vert, new_importance = gpu_optimize_buffers(new_pos, new_faces, corner_attr, new_colors, src_vert=src_vert, importance=new_importance)
                 gpu_done = True
             except Exception as exc:
-                print(f"[LOD Generator] GPU order optimization skipped on {name}: {exc}")
-
-    before_tris = (source_index_count if source_index_count is not None
-                   else len(indices)) // 3
+                print(f'[LOD Generator] GPU order optimization skipped on {name}: {exc}')
+    before_tris = (source_index_count if source_index_count is not None else len(indices)) // 3
     after_tris = new_faces.shape[0]
-
-    # Nothing left: adding an object with no triangles used to happen silently.
-    # Checked on the result, not on the settings - if it isn't zero, nothing
-    # about the behavior changes.
-    if new_faces.shape[0] == 0:
-        if len(indices) < 3:
-            # source_index_count is set by whichever step shrank the buffer
-            # first (duplicate drop, Pre-prune). Pre-prune has no cap in
-            # Light, and a model of small parts only can lose all of them.
-            if source_index_count is not None and source_index_count >= 3:
-                raise SimplifyEmpty(
-                    f"{name}: nothing was left to simplify - duplicate removal "
-                    f"or Pre-prune took every triangle. Use a Mode without "
-                    f"Pre-prune (Careful or Standard)")
-            raise SimplifyEmpty(f"{name}: the source mesh has no triangles")
-        raise SimplifyEmpty(
-            f"{name}: simplification returned 0 triangles. Lower Target Error "
-            f"(Prune removes whole disconnected parts once the error budget "
-            f"covers them) or use a mode without Prune")
-
-    # The LOD lands in the source object's own collection(s), not the active
-    # one, so the scene hierarchy of the family matches the original.
+    retention = material_retention(old_mat, indices, new_mat_ids, new_faces if corner_attr is None else corner_attr, materials)
     collections = list(src.users_collection) or [context.collection]
-    obj = build_object_from_buffers(
-        name, collections, new_pos, new_faces,
-        # A flat source gets no custom split normals back (see flat_source):
-        # the LOD stays flat, exactly like the mesh it came from. Under
-        # Recalculate + Smooth the source normals are replaced wholesale after
-        # the topology is final, so carrying them here would be wasted work.
-        new_norm if not (flat_source or use_smooth_normals) else None, new_uv,
-        materials=materials if any(m is not None for m in materials) else None,
-        mat_ids=new_mat_ids, uv_info=uv_info,
-        colors=new_colors, color_info=color_info,
-        corner_attr=corner_attr, notes=notes,
-    )
-    # Mirror the source's place in the hierarchy: same parent (if any),
-    # same world transform either way.
+    obj = build_object_from_buffers(name, collections, new_pos, new_faces, new_norm if normals_mode == 'PRESERVE' and (not flat_source) else None, new_uv, materials=materials if any((m is not None for m in materials)) else None, mat_ids=new_mat_ids, uv_info=uv_info, colors=new_colors, color_info=color_info, corner_attr=corner_attr, notes=notes)
+    msfs_data.copy_settings(src, obj)
     if src.parent is not None:
         obj.parent = src.parent
         obj.parent_type = src.parent_type
         if src.parent_type == 'BONE':
             obj.parent_bone = src.parent_bone
+        if src.parent_type in {'VERTEX', 'VERTEX_3'}:
+            obj.parent_vertices = tuple(src.parent_vertices)
         obj.matrix_parent_inverse = src.matrix_parent_inverse.copy()
-    obj.matrix_world = src.matrix_world.copy()
-
-    # Built before Merge by Distance so the weights are indexed by the same
-    # vertices we just wrote; welding merges the weights along with the
-    # vertices, so the group stays valid for the Decimate pass afterwards.
-    # Kept as a NAME, not as the VertexGroup pointer: applying the Decimate
-    # modifier below rebuilds the object's data and leaves such a pointer
-    # dangling, so reading .name off it afterwards returns a truncated string
-    # and removing it raises "DeformGroup '<garbage>' not in object".
+    if src.parent is not None and src.parent_type in {'VERTEX', 'VERTEX_3'}:
+        obj.matrix_basis = src.matrix_basis.copy()
+    else:
+        obj.matrix_world = src.matrix_world.copy()
+    if weights is not None:
+        if src_vert is None:
+            raise RuntimeError('Importance-mask weights have no source vertex mapping')
+        else:
+            try:
+                apply_vertex_weights(obj, weights, src_vert)
+            except Exception as exc:
+                print(f'[LOD Generator] Weight transfer failed on {obj.name}: {exc}')
+                traceback.print_exc()
+                notes.append('groups_failed')
     importance_group_name = None
     if use_decimate_finish and new_importance is not None:
         try:
-            importance_group_name = build_decimate_importance_group(
-                obj, new_importance).name
+            importance_group_name = build_decimate_importance_group(obj, new_importance, None).name
         except Exception as exc:
-            print(f"[LOD Generator] Importance group for Decimate failed on "
-                  f"{obj.name}: {exc}")
-
+            print(f'[LOD Generator] Importance group for Decimate failed on {obj.name}: {exc}')
     if merge_on_object:
         try:
             merge_by_distance(obj, merge_threshold)
         except Exception as exc:
-            print(f"[LOD Generator] Merge by Distance failed on {obj.name}: {exc}")
-        # The operator weld can collapse faces; the count above is from the
-        # buffers. A Decimate finish below re-reads it too.
+            print(f'[LOD Generator] Merge by Distance failed on {obj.name}: {exc}')
         after_tris = mesh_tri_count(obj.data)
-
-    # After the weld: the mesh keeps per-corner UVs, which is what lets Decimate
-    # interpolate them instead of snapping across seams.
     if use_decimate_finish:
         try:
-            after_tris = decimate_to_target(
-                obj, target_index_count // 3,
-                vertex_group=importance_group_name,
-                vertex_group_factor=importance_weight)
+            after_tris = decimate_to_target(obj, target_index_count // 3, vertex_group=importance_group_name, vertex_group_factor=importance_weight)
         except Exception as exc:
-            print(f"[LOD Generator] Decimate finish failed on {obj.name}: {exc}")
+            print(f'[LOD Generator] Decimate finish failed on {obj.name}: {exc}')
             traceback.print_exc()
-            notes.append(("decimate_failed", None))
+            notes.append('decimate_failed')
         if importance_group_name:
-            # Internal artifact (it holds inverted importance) - don't leave it
-            # on the finished LOD. Looked up again by name, and inside the try:
-            # losing the cleanup must not lose the whole LOD.
             try:
                 stale = obj.vertex_groups.get(importance_group_name)
                 if stale is not None:
                     obj.vertex_groups.remove(stale)
             except Exception as exc:
-                print(f"[LOD Generator] Could not remove the temporary "
-                      f"importance group on {obj.name}: {exc}")
-
-    # Only where the mesh was rebuilt on the object - the buffer path already
-    # drops them in weld_position_buffers. Must run before the GPU reordering
-    # below, which stamps the mesh with its vertex/face counts: removing
-    # vertices after that would leave the mark describing a mesh that changed.
-    # The n == 0 early exit makes the normal path free.
+                print(f'[LOD Generator] Could not remove the internal group {importance_group_name} from {obj.name}: {exc}')
     if rebuilt_after:
         try:
-            gone = drop_loose_verts(obj)
-            if gone:
-                print(f"[LOD Generator] {obj.name}: removed {gone} vertices no "
-                      f"face used")
+            drop_loose_verts(obj)
         except Exception as exc:
-            print(f"[LOD Generator] loose-vertex cleanup skipped on "
-                  f"{obj.name}: {exc}")
+            print(f'[LOD Generator] Could not drop loose vertices on {obj.name}: {exc}')
+    after_tris = mesh_tri_count(obj.data)
+    if after_tris == 0:
+        mesh = obj.data
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise SimplifiedAway(f"{name}: no triangles survived the finish")
 
-    # After the Decimate finish, so the generator sees the topology that is
-    # actually left - recalculating before it would describe a mesh that no
-    # longer exists.
-    # A failure keeps the LOD and says so in the panel: it was built without
-    # the source normals, so it is fully smooth until they are recalculated.
-    if use_smooth_normals:
+    if normals_mode != 'PRESERVE':
         try:
-            recalculated = generate_normals(obj, smooth_crease_angle)
-            if not recalculated:
-                print(f"[LOD Generator] meshoptimizer in this build cannot "
-                      f"generate normals - {obj.name} keeps the normals it "
-                      f"was built with")
+            apply_normals_mode(obj, normals_mode, finish.smooth_angle, finish.flatten_panels, finish.panel_bevel_ratio, finish.smooth_normal_relax, texture_size=getattr(finish, 'texture_size', 0), texture_area_scale=getattr(finish, 'texture_area_scale', 1.0))
         except Exception as exc:
-            print(f"[LOD Generator] Recalculate + Smooth failed on "
-                  f"{obj.name}: {exc}")
+            print(f'[LOD Generator] Normals post-process ({normals_mode}) failed on {obj.name}: {exc}')
             traceback.print_exc()
-            recalculated = False
-        if not recalculated:
-            notes.append(("normals_post_failed", None))
-
-    if gpu_order:
+            notes.append('normals_post_failed')
+    if gpu_optimize:
         try:
             if rebuilt_after:
                 reorder_object_for_gpu(obj)
             elif gpu_done:
-                mark_gpu_ordered(obj.data)   # done on the buffers above
+                mark_gpu_ordered(obj.data)
         except Exception as exc:
-            print(f"[LOD Generator] GPU order optimization skipped on "
-                  f"{obj.name}: {exc}")
-
-    # Last, once the mesh is final: Merge by Distance selects everything to do
-    # its work, so clearing the selection any earlier would be undone.
+            print(f'[LOD Generator] GPU order optimization skipped on {obj.name}: {exc}')
     deselect_mesh_elements(obj.data)
+    lod_buffers = None
+    folds, fold_share = (0, 0.0)
+    try:
+        lod_buffers = mesh_to_position_buffers(obj.data)
+        mask = _folded_mask(*lod_buffers)
+        if mask.any():
+            folds = int(mask.sum())
+            fold_share = _area_share(*lod_buffers, mask)
+            src_mask = _folded_mask(positions, indices)
+            if src_mask.any():
+                fold_share = max(0.0, fold_share - _area_share(positions, indices, src_mask))
+            print(f'[LOD Generator] {obj.name}: {folds} triangles of thin walls folded onto each other, {100.0 * fold_share:.2f}% of its area')
+    except Exception as exc:
+        print(f'[LOD Generator] Fold check skipped on {obj.name}: {exc}')
+    shape = None
+    try:
+        if src_shape is not None:
+            shape = shape_loss(src_shape, shape_extent(*(lod_buffers or mesh_to_position_buffers(obj.data))))
+        if shape is not None:
+            vol = 'volume n/a (thin shell)' if shape['thin'] else 'volume n/a (error bar too wide)' if shape['volume'] is None else f"volume {-100.0 * shape['volume']:+.1f}% +-{100.0 * shape['uncertainty']:.1f}"
+            print(f"[LOD Generator] {obj.name} shape: {vol}, box {-100.0 * shape['axis']:+.1f}%, boundary shift {100.0 * shape['boundary']:.2f}% of area")
+    except Exception as exc:
+        print(f'[LOD Generator] Shape check skipped on {obj.name}: {exc}')
+    return (obj, before_tris, after_tris, {'retention': retention, 'notes': notes, 'shape': shape, 'folds': folds, 'fold_share': fold_share, 'flat': flat_source})
 
-    # On the finished object, not on the buffers: the Decimate finish and the
-    # Edit Mode weld both cut further, and measuring before them would flatter
-    # every level that used one. The LOD is small, so reading it back is cheap.
-    # No source measurement means the check is off in Preferences.
+
+MAX_ATTRIBUTE_COLUMNS = 32
+
+
+JOINT_SNAP = 1e-5
+
+
+def _part_frame(obj):
+    """(3x3 linear part, translation, inverse of the linear part or None) of
+    obj's world matrix, float64. None for a zero scale, which cannot be
+    mapped back."""
+    m = np.array(obj.matrix_world, dtype=np.float64)
+    lin, t = m[:3, :3], m[:3, 3]
+    try:
+        inv = np.linalg.inv(lin)
+    except np.linalg.LinAlgError:
+        inv = None
+    return lin, t, inv
+
+
+def _unit_rows(v):
+    lengths = np.linalg.norm(v, axis=1, keepdims=True)
+    np.divide(v, lengths, out=v, where=lengths > 1e-12)
+    return v
+
+
+def _border_vertices(positions, tris):
+    """Every vertex at a position one of the part's open edges passes
+    through, wedges included - the seam has to snap whole."""
+    if not len(tris):
+        return np.zeros(0, dtype=np.int64)
+    pid = _position_ids(np.array(positions, dtype=np.float32, copy=True))
+    open_ = _open_edges(pid, tris)
+    corners = np.concatenate([tris[open_], tris[:, [1, 2, 0]][open_]])
+    if not len(corners):
+        return np.zeros(0, dtype=np.int64)
+    return np.flatnonzero(np.isin(pid, np.unique(pid[corners])))
+
+
+def snap_near_seams(positions, indices, tol):
+    """Open-edge vertices of one mesh closer than tol but not equal are moved
+    onto one position before simplifying. meshoptimizer joins only exact
+    positions, so a seam stitched 1e-6 apart is two borders to it, each side
+    collapses its own way and the later weld finds them too far apart
+    (air_test hull, lod_3: 675 -> 586 open edges, the reported hole gone). Never
+    folds an edge of the mesh, never moves a vertex farther than tol (a chain
+    of pairs does not drag it). Returns (positions, vertices moved); the input
+    array is not touched."""
+    tris = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+    if tol <= 0.0 or not len(tris):
+        return positions, 0
+    n = len(positions)
+    pid = _position_ids(np.array(positions, dtype=np.float32, copy=True))
+    open_ = _open_edges(pid, tris)
+    corners = np.concatenate([tris[open_], tris[:, [1, 2, 0]][open_]])
+    # One point per border position: the copies a dropped duplicate face
+    # leaves behind sit on the same spot and would only feed the pair search
+    # zero distances (skinnedman: 111k candidates, 0.28 s -> one per spot).
+    spot = np.unique(pid[corners])
+    if len(spot) < 2:
+        return positions, 0
+    try:
+        pairs = _distance_pairs(np.asarray(positions[spot], dtype=np.float64), tol)
+    except WeldTooDense:
+        return positions, 0
+    if not len(pairs):
+        return positions, 0
+    pa, pb = spot[pairs[:, 0]], spot[pairs[:, 1]]
+    lo, hi = np.minimum(pa, pb), np.maximum(pa, pb)
+    # Edges of the triangles at those spots only - a few, not the mesh.
+    near_tris = pid[tris[np.isin(pid[tris], np.concatenate([pa, pb])).any(axis=1)]]
+    edge = np.sort(np.stack([near_tris, near_tris[:, [1, 2, 0]]], 2).reshape(-1, 2), 1)
+    pairs = pairs[~np.isin(lo * n + hi, edge[:, 0] * n + edge[:, 1])]
+    if not len(pairs):
+        return positions, 0
+    labels = _union_labels(np.arange(len(spot), dtype=np.int64), pairs)
+    involved = np.unique(pairs.ravel())
+    lab = labels[involved]
+    order = np.argsort(lab, kind='stable')
+    members, mlab = involved[order], lab[order]
+    first = np.ones(len(mlab), dtype=bool)
+    first[1:] = mlab[1:] != mlab[:-1]
+    rep = members[first][np.cumsum(first) - 1]
+    target = np.asarray(positions[spot[rep]], dtype=np.float64)
+    near = (np.linalg.norm(np.asarray(positions[spot[members]], dtype=np.float64)
+                           - target, axis=1) <= tol) & (members != rep)
+    moved_pid, target = spot[members[near]], target[near]
+    if not len(moved_pid):
+        return positions, 0
+    # Every wedge at a moved position goes with it.
+    upid, first_at = np.unique(moved_pid, return_index=True)
+    lut = np.full(n, -1, dtype=np.int64)
+    lut[upid] = np.arange(len(upid))
+    at = np.flatnonzero(lut[pid] >= 0)
+    out = np.array(positions, copy=True)
+    out[at] = target[first_at][lut[pid[at]]]
+    return out, len(at)
+
+
+def _snap_junctions(positions, part_of, candidates, tol):
+    """Where open edges of two different parts meet within tol, move every
+    vertex of the meeting onto one exact position, so meshoptimizer's
+    position remap joins them into a seam. A meeting that would also fold two
+    distinct points of one part together is left alone. Returns the junction
+    mask; positions is changed in place."""
+    junction = np.zeros(len(positions), dtype=bool)
+    cand = np.asarray(candidates, dtype=np.int64)
+    if len(cand) < 2 or tol <= 0.0:
+        return junction
+    pts = np.asarray(positions[cand], dtype=np.float64)
+    pid = _position_ids(np.array(pts, dtype=np.float32, copy=True))
+    try:
+        pairs = _distance_pairs(pts, tol)
+    except WeldTooDense:
+        # Exact coincidence only: every member against its group's first.
+        member = np.flatnonzero(pid != np.arange(len(pid)))
+        pairs = np.stack([pid[member], member], axis=1)
+    if not len(pairs):
+        return junction
+    pairs = pairs[part_of[cand[pairs[:, 0]]] != part_of[cand[pairs[:, 1]]]]
+    if not len(pairs):
+        return junction
+    labels = _union_labels(np.arange(len(cand), dtype=np.int64), pairs)
+    involved = np.unique(pairs.ravel())
+    lab = labels[involved]
+    prt = part_of[cand[involved]].astype(np.int64)
+    n_parts = int(prt.max()) + 1
+    group_part = lab * n_parts + prt
+    # (group, part) holding two distinct positions: snapping would collapse
+    # an edge of that part.
+    combo = np.unique(group_part * len(cand) + pid[involved])
+    gp, gp_count = np.unique(combo // len(cand), return_counts=True)
+    bad = np.unique(gp[gp_count > 1] // n_parts)
+    groups, group_parts = np.unique(np.unique(group_part) // n_parts,
+                                    return_counts=True)
+    good = groups[(group_parts > 1) & ~np.isin(groups, bad)]
+    keep = np.isin(lab, good)
+    if not keep.any():
+        return junction
+    members, mlab = involved[keep], lab[keep]
+    order = np.argsort(mlab, kind='stable')
+    members, mlab = members[order], mlab[order]
+    first = np.ones(len(mlab), dtype=bool)
+    first[1:] = mlab[1:] != mlab[:-1]
+    rep = members[first][np.cumsum(first) - 1]
+    positions[cand[members]] = positions[cand[rep]]
+    junction[cand[members]] = True
+    return junction
+
+
+def _spanning_triangles(simplified, part_of):
+    """Triangles with corners in more than one part: they cannot be cut back
+    into the objects."""
+    tp = part_of[np.asarray(simplified, dtype=np.int64).reshape(-1, 3)]
+    return int(np.count_nonzero((tp[:, 0] != tp[:, 1]) | (tp[:, 0] != tp[:, 2])))
+
+
+def _merge_retention(parts):
+    """Per-part material_retention lists summed by material name."""
+    acc, order = {}, []
+    for lst in parts:
+        for name, fed, out in (lst or ()):
+            if name not in acc:
+                acc[name] = [0, 0]
+                order.append(name)
+            acc[name][0] += fed
+            acc[name][1] += out
+    return [(nm, acc[nm][0], acc[nm][1]) for nm in order] or None
+
+
+@contextlib.contextmanager
+def evaluated_source(context, obj):
+    """Read the posed, evaluated source without changing the original."""
+    evaluated = None
+    try:
+        evaluated, mesh = get_evaluated_mesh(context, obj)
+        yield mesh
+    finally:
+        if evaluated is not None:
+            evaluated.to_mesh_clear()
+
+
+_DEFAULT_QUAD_UV = np.array([(0, 0), (1, 0), (1, 1), (0, 1)], dtype=np.float32)
+
+
+def _default_uv_layout(me, uv):
+    """Check each face against Blender's initial UVs in loop order."""
+    sizes = np.empty(len(me.polygons), dtype=np.int32)
+    me.polygons.foreach_get("loop_total", sizes)
+    starts = np.empty_like(sizes)
+    me.polygons.foreach_get("loop_start", starts)
+    for size in np.unique(sizes):
+        if size <= 4:
+            pattern = _DEFAULT_QUAD_UV[:size]
+        else:
+            angle = np.arange(size) * (2 * np.pi / size)
+            pattern = 0.5 + 0.5 * np.column_stack((np.sin(angle), np.cos(angle)))
+        face_starts = starts[sizes == size]
+        for offset in range(size):
+            if not np.allclose(uv[face_starts + offset], pattern[offset], atol=1e-5, rtol=0):
+                return False
+    return True
+
+
+def find_unwrapped_uv_layers(me, layers=None, threshold=UNWRAPPED_UV_LOCKED):
+    """Share of vertices carrying 3+ UVs, per layer: that is Kind_Locked, and
+    nothing collapses at any ratio. Returns [{index, name, locked, default}]
+    over threshold, index into `layers` (me.uv_layers when None).
+    `default` marks the never-unwrapped layer specifically - Blender fills a
+    new one with the unit square on every face, so the values span exactly
+    0..1 and number at most one per face corner. Only those are safe to drop:
+    a per-face atlas locks the mesh just as hard but its coordinates mean
+    something, and so does a layout parked on a single texel."""
+    layers = list(me.uv_layers) if layers is None else list(layers)
+    n_loops = len(me.loops)
+    if not layers or n_loops == 0 or len(me.vertices) == 0:
+        return []
+    loop_vert = np.empty(n_loops, dtype=np.int64)
+    me.loops.foreach_get("vertex_index", loop_vert)
+    n_vert = np.int64(len(me.vertices))
+    found = []
+    for i, layer in enumerate(layers):
+        flat = np.empty(n_loops * 2, dtype=np.float32)
+        layer.uv.foreach_get("vector", flat)
+        # Same 1e-5 quantum the dedup key uses, so this counts the wedges the
+        # key would actually make. Clipped into int32 so the pair packs into one
+        # uint64 exactly - only UVs past ~21474 units merge, and merging can
+        # only under-report a layer, never flag a good one.
+        q = np.clip(np.rint(flat.reshape(-1, 2).astype(np.float64) * 1e5),
+                    -2 ** 31, 2 ** 31 - 1).astype(np.int32).view(np.uint32)
+        per_vert = _uv_wedges_per_vertex(loop_vert, q, n_vert)
+        locked = float((per_vert >= 3).mean()) if len(per_vert) else 0.0
+        if locked < threshold:
+            continue
+        default = _default_uv_layout(me, flat.reshape(-1, 2))
+        found.append({"index": i, "name": layer.name, "locked": locked,
+                      "default": default})
+    return found
+
+
+def _border_loops(positions, indices, max_edges=HOLE_FILL_EDGES):
+    """Simple closed border loops of a triangle buffer, by position: a loop
+    is (buffer vertex ids in face-edge order, length, centroid, the normal
+    of the triangle owning each edge as an n x 3 array). A position with
+    two open edges leaving it is a junction (two cracks sharing a vertex,
+    common on a scan); walks start there first, so each lobe closes back
+    on the junction and is a loop of its own. A chain that reaches a
+    junction it did not start from, or dead-ends, is skipped."""
+    tris = indices.reshape(-1, 3).astype(np.int64)
+    if len(tris) == 0:
+        return []
+    pos_id = _position_ids(positions)
+    open_ = _open_edges(pos_id, tris)
+    if not open_.any():
+        return []
+    ti, ci = np.nonzero(open_)
+    a = tris[ti, ci]
+    b = tris[ti, (ci + 1) % 3]
+    pa, pb = pos_id[a], pos_id[b]
+    p = positions.astype(np.float64)
+    tn = np.cross(p[tris[ti, 1]] - p[tris[ti, 0]], p[tris[ti, 2]] - p[tris[ti, 0]])
+    # every open edge's length at once: numpy's row norm equals its 1-D
+    # norm per edge, float32 and float64, 1.24 and 2.3 (measured)
+    elen = np.linalg.norm(positions[b] - positions[a], axis=1).tolist()
+    nxt = {}
+    for s0, e0, ia, ib, k in zip(pa.tolist(), pb.tolist(), a.tolist(), b.tolist(), range(len(ti))):
+        nxt.setdefault(s0, []).append((e0, ia, ib, k))
+    used, loops = set(), []
+    starts = sorted(nxt, key=lambda s0: -len(nxt[s0]))
+    for s0 in starts:
+        for entry in nxt[s0]:
+            if (s0, entry[0]) in used:
+                continue
+            loop, cur, ent, closed, length, ks = [], s0, entry, False, 0.0, []
+            for _ in range(max_edges + 1):
+                e0, ia, ib, k = ent
+                if (cur, e0) in used:
+                    break
+                used.add((cur, e0))
+                loop.append(ia)
+                length += elen[k]
+                ks.append(k)
+                cur = e0
+                if cur == s0:
+                    closed = True
+                    break
+                cands = nxt.get(cur, ())
+                if len(cands) != 1 or (cur, cands[0][0]) in used:
+                    break
+                ent = cands[0]
+            if closed and 3 <= len(loop) <= max_edges:
+                loops.append((loop, length, positions[loop].mean(axis=0), tn[ks]))
+    return loops
+
+
+def fill_small_holes(positions, indices, span=HOLE_FILL_SPAN):
+    """Fill Holes: fan over every simple border loop whose rim is narrower
+    than span x the bounding-box diagonal (its own bounding-box diagonal;
+    a perimeter is 3x the width of a round hole and 2x the length of a
+    crack, so it is no measure of size). No edge cap: a rim of a thousand
+    edges is what a scan with a wall cut away carries. The cracks and
+    pinholes a scan carries lock the simplifier and the seam stage cannot
+    end a line on them. Returns (indices, loops filled)."""
+    limit = span * float(np.linalg.norm(positions.max(axis=0) - positions.min(axis=0)))
+    loops = []
+    for lp in _border_loops(positions, indices, max_edges=1 << 30):
+        p = positions[lp[0]]
+        if float(np.linalg.norm(p.max(axis=0) - p.min(axis=0))) >= limit:
+            continue
+        # A small open patch - a card, a leaf, a decal - has a rim too; a
+        # fan over it is the patch doubled, with the normal flipped.
+        if _is_outline(positions, lp[0], lp[3]):
+            continue
+        loops.append(lp)
+    return _fan_loops(positions, indices, loops), len(loops)
+
+
+def fill_new_holes(src_pos, src_idx, positions, indices, max_edges=HOLE_FILL_EDGES):
+    """Fill the holes simplification opened. A LOD border loop existed
+    before when one of its vertices sits on a source open-edge vertex: a
+    collapse keeps positions and a rim vertex stays a rim vertex; Vertex
+    Update slides it, hence RIM_TOL. Everything else - a pruned patch, a
+    sliver gone degenerate - is new and is fanned. A source rim with one
+    flipped face is no loop but still a set of open-edge vertices, so no
+    loop walk on the source side. Outlines of small patches are never
+    holes. Returns (indices, loops filled)."""
+    lod_loops = _border_loops(positions, indices, max_edges)
+    if not lod_loops:
+        return indices, 0
+    src_tris = src_idx.reshape(-1, 3).astype(np.int64)
+    cells = set()
+    if len(src_tris):
+        open_ = _open_edges(_position_ids(src_pos), src_tris)
+        ti, ci = np.nonzero(open_)
+        rim = np.unique(np.concatenate([src_tris[ti, ci], src_tris[ti, (ci + 1) % 3]]))
+        diag = float(np.linalg.norm(src_pos.max(axis=0) - src_pos.min(axis=0)))
+        tol = max(RIM_TOL * diag, 1e-12)
+        cells = set(map(tuple, np.floor(src_pos[rim].astype(np.float64) / tol).astype(np.int64).tolist()))
+    shifts = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+    new = []
+    for lp in lod_loops:
+        loop, length, centre, owner_n = lp
+        if cells:
+            cx = np.floor(positions[loop].astype(np.float64) / tol).astype(np.int64).tolist()
+            if any((x + dx, y + dy, z + dz) in cells for x, y, z in cx for dx, dy, dz in shifts):
+                continue
+        if _is_outline(positions, loop, owner_n):
+            continue
+        new.append(lp)
+    return _fan_loops(positions, indices, new), len(new)
+
+
+MESHOPT_LOCK_BORDER = native_build.FIXED_FLAGS["meshopt_SimplifyLockBorder"]
+
+
+MESHOPT_SPARSE = native_build.FIXED_FLAGS["meshopt_SimplifySparse"]
+
+
+MESHOPT_ERROR_ABSOLUTE = native_build.FIXED_FLAGS["meshopt_SimplifyErrorAbsolute"]
+
+
+MESHOPT_PRUNE = native_build.FIXED_FLAGS["meshopt_SimplifyPrune"]
+
+
+WEDGE_UNIFY_MAX_ANGLE = math.radians(45.0)
+
+
+WEDGE_FOLD_DOT = math.cos(math.radians(120.0))
+
+
+PANEL_PLANE_TOL = math.radians(2.0)   # how flat a patch must be to count as one
+
+
+PANEL_MIN_DRIFT = math.radians(15.0)  # corner normals must actually be off the plane
+
+
+PANEL_OFF_PLANE = math.radians(5.0)   # a corner this far off counts as smeared
+
+
+class SimplifiedAway(SimplifyEmpty):
+    """There were triangles to simplify and the collapse took them all -
+    not a source or a pre-pass left empty."""
+
+
+def _read_source(context, src, name, use_attributes, use_multi_uv=False, use_vcolor_importance=False, importance_source='VCOLOR', importance_vgroup='', skip_unwrapped_uv=False, source_scan=None, drop_duplicates=False, level=0, fill_tiny_holes=False, fill_holes_span=HOLE_FILL_SPAN, snap_tol=0.0):
+    """Read a source once per run; reuse its buffers across levels with identical settings."""
+    said = []
+
+    def say(msg):
+        print(msg.replace('{name}', name))
+        said.append(msg)
+
+    def replay(msgs):
+        for msg in msgs:
+            print(msg.replace('{name}', name))
+    reads = (use_attributes, use_multi_uv, use_vcolor_importance, importance_source, importance_vgroup, skip_unwrapped_uv)
+    memo = _SOURCE_MEMO
+    core_key = None
+    if memo is not None and src.type == 'MESH':
+        core_key = (src.as_pointer(), src.name, src.data.as_pointer(), len(src.data.vertices), len(src.data.polygons), id(source_scan), use_attributes, use_multi_uv, False, False, None, None, use_vcolor_importance, importance_source, importance_vgroup, skip_unwrapped_uv, False)
+    stored = None if core_key is None else memo.get(core_key)
+    level_key = None
+    if stored is not None:
+        level_key = (core_key, tuple(removed_slots(stored[0]['materials'], level) if level else ()), drop_duplicates, snap_tol, fill_tiny_holes, fill_holes_span, 0.0)
+        hit = memo.get(level_key)
+        if hit is not None:
+            replay(stored[1])
+            replay(hit[1])
+            fields = _level_base(stored[0])
+            fields.update(((k, v) for k, v in hit[0].items() if v is not None))
+            return SimpleNamespace(**_copy_tree(fields, {}))
+        replay(stored[1])
+        core = _copy_tree(stored[0], {})
+    else:
+        core = _read_core(context, src, source_scan, say, *reads)
+        if core_key is not None:
+            memo[core_key] = (_copy_tree(core, {}), list(said))
+            level_key = (core_key, tuple(removed_slots(core['materials'], level) if level else ()), drop_duplicates, snap_tol, fill_tiny_holes, fill_holes_span, 0.0)
+    said.clear()
+    rd = _read_level(core, src, level, drop_duplicates, snap_tol, fill_tiny_holes, fill_holes_span, say)
+    if level_key is not None:
+        changed = {k: None if rd[k] is core[k] else rd[k].copy() for k in ('positions', 'indices')}
+        changed.update(_copy_tree({k: rd[k] for k in ('source_len', 'dropped', 'removed', 'notes')}, {}))
+        memo[level_key] = (changed, list(said))
+    return SimpleNamespace(**rd)
+
+
+@contextlib.contextmanager
+def source_cache():
+    """Inside it _read_source keeps its reads (one Generate press, every
+    level and part): evaluating and reading a source again costs what the
+    first read did (hellga 1.5M: ~2.7 s a level). Outside it nothing is
+    kept - a source edited between two presses is read anew."""
+    global _SOURCE_MEMO
+    if _SOURCE_MEMO is not None:
+        yield
+        return
+    _SOURCE_MEMO = {}
+    try:
+        yield
+    finally:
+        _SOURCE_MEMO = None
+
+
+def simplify_object(context, src, ratio, target_error, options, use_attributes, normal_weight, uv_weight, name, do_merge, merge_threshold, use_vertex_update=False, protect_uv_seams=False, use_vcolor_importance=False, importance_weight=0.5, preprune_threshold=0.0, use_multi_uv=False, normals_mode='PRESERVE', smooth_angle=0.523599, use_decimate_finish=False, importance_source='VCOLOR', importance_vgroup='', flatten_panels=False, panel_bevel_ratio=0.02, smooth_normal_relax=1.5, texture_size=0, importance_strength=0.0, drop_duplicates=False, fill_tiny_holes=False, fill_holes_span=HOLE_FILL_SPAN, fill_new_holes=False, protect_material_borders=False, preprune_budget=1.0, retarget_steps=0, skip_unwrapped_uv=False, source_scan=None, gpu_optimize=False, target_tris=0, check_shape=True, level=0, tolerance=None, repair_uv_islands=False):
+    rd = _read_source(context, src, name, use_attributes, use_multi_uv=use_multi_uv, use_vcolor_importance=use_vcolor_importance, importance_source=importance_source, importance_vgroup=importance_vgroup, skip_unwrapped_uv=skip_unwrapped_uv, source_scan=source_scan, drop_duplicates=drop_duplicates, level=level, fill_tiny_holes=fill_tiny_holes, fill_holes_span=fill_holes_span, snap_tol=merge_threshold if do_merge else 0.0)
+    if rd.removed and (not len(rd.indices)):
+        raise SimplifyEmpty(f'{name}: every material of {src.name} is set to leave this level (Remove Materials)')
+    notes, materials, weights = (rd.notes, rd.materials, rd.weights)
+    use_vcolor_importance = rd.use_vcolor_importance
+    flat_source = rd.flat_source
+    positions, indices, src_vert = (rd.positions, rd.indices, rd.src_vert)
+    uv_info, color_info = (rd.uv_info, rd.color_info)
+    if tolerance is not None:
+        options |= MESHOPT_ERROR_ABSOLUTE
+        target_error = tolerance
+    src_shape = None
+    if flat_source:
+        normal_weight = 0.0
+    target_index_count = _target_index_count(rd.source_len, ratio, target_tris)
+    source_index_count = None
+    if rd.dropped or rd.removed:
+        source_index_count = rd.source_len
+        target_index_count = min(target_index_count, len(indices))
+    origin = None
+    if use_attributes:
+        normals, uvs, mat_ids = (rd.normals, rd.uvs, rd.mat_ids)
+        importance, has_color = (rd.importance, rd.has_color)
+        has_uv, colors_arg = (rd.has_uv, rd.colors_arg)
+        imp_arg = importance if use_vcolor_importance and has_color else None
+        imp_w = importance_weight if use_vcolor_importance and has_color else 0.0
+        seam_lock = None
+        if (protect_uv_seams or protect_material_borders) and options & native_build.MESHOPT_PERMISSIVE:
+            seam_lock = build_seam_protect_lock(positions, uvs, has_uv, mat_ids, protect_uv=protect_uv_seams, protect_material=protect_material_borders)
+        priority_arr = None
+        if imp_arg is not None:
+            priority_arr = build_importance_priority(importance, importance_strength)
+        vertex_lock = None
+        for part in (seam_lock, priority_arr, None):
+            if part is None:
+                continue
+            vertex_lock = part if vertex_lock is None else vertex_lock | part
+        if preprune_threshold > 0.0:
+            indices, used_thr, removed = apply_preprune(positions, indices, preprune_threshold, preprune_budget)
+            if removed:
+                note = '' if used_thr == preprune_threshold else f' (threshold backed off to {used_thr:.4f})'
+                print(f'[LOD Generator] {src.name}: Pre-prune removed {removed} triangles{note}')
+                if source_index_count is None:
+                    source_index_count = len(indices) + removed * 3
+            target_index_count = min(target_index_count, len(indices))
+        src_shape = shape_extent(positions, indices) if check_shape else None
+        options = apply_sparse_option(options, positions, indices)
+        if use_vertex_update:
+            held = {}
+
+            def _update_call(err):
+                up, simp, un, uu, uc, res = native_simplify_with_update(positions, normals, uvs, has_uv, indices, target_index_count, err, options, normal_weight, uv_weight, vertex_lock=vertex_lock, importance=imp_arg, importance_weight=imp_w)
+                held[id(simp)] = (simp, up, un, uu, uc)
+                return (simp, res)
+            simplified, result_error, used_err, extra = simplify_to_target(_update_call, target_index_count, target_error, steps=retarget_steps)
+            _, upd_pos, upd_norm, upd_uv, upd_col = held[id(simplified)]
+            if extra:
+                print(f'[LOD Generator] {src.name}: overshot the target, Target Error lowered to {used_err:.4f} in {extra} pass(es)')
+            out_pos, out_norm, out_uv = (upd_pos, upd_norm, upd_uv)
+        else:
+            simplified, result_error, used_err, extra = simplify_to_target(lambda err: native_simplify_attributes(positions, normals, uvs, has_uv, indices, target_index_count, err, options, normal_weight, uv_weight, vertex_lock=vertex_lock, importance=imp_arg, importance_weight=imp_w), target_index_count, target_error, steps=retarget_steps)
+            if extra:
+                print(f'[LOD Generator] {src.name}: overshot the target, Target Error lowered to {used_err:.4f} in {extra} pass(es)')
+            out_pos, out_norm, out_uv = (positions, normals, uvs)
+        mat_c, col_c, imp_c = (mat_ids, colors_arg, imp_arg)
+        if _repair_applies(repair_uv_islands, has_uv, options, protect_uv_seams):
+            fixed = None
+            try:
+                fixed = repair_torn_uv_islands(positions, indices, uvs, simplified, np.arange(len(positions)), out_pos, out_uv)
+            except Exception as exc:
+                print(f'[LOD Generator] {name}: UV island repair failed: {exc}')
+                traceback.print_exc()
+            if fixed is not None and fixed[3]:
+                simplified, origin, out_uv = fixed[:3]
+                out_pos, out_norm = (out_pos[origin], out_norm[origin])
+                mat_c = mat_ids[origin]
+                col_c = colors_arg[origin] if colors_arg is not None else None
+                imp_c = imp_arg[origin] if imp_arg is not None else None
+                print(f'[LOD Generator] {name}: Repair UV Islands re-read {fixed[3]} corners on {fixed[4]} triangles')
+        new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors, new_importance = compact_after_simplify(out_pos, simplified, out_norm, out_uv if has_uv else None, mat_c, col_c, imp_c)
+    else:
+        vert_mat = rd.vert_mat
+        if preprune_threshold > 0.0:
+            indices, used_thr, removed = apply_preprune(positions, indices, preprune_threshold, preprune_budget)
+            if removed:
+                note = '' if used_thr == preprune_threshold else f' (threshold backed off to {used_thr:.4f})'
+                print(f'[LOD Generator] {src.name}: Pre-prune removed {removed} triangles{note}')
+                if source_index_count is None:
+                    source_index_count = len(indices) + removed * 3
+            target_index_count = min(target_index_count, len(indices))
+        src_shape = shape_extent(positions, indices) if check_shape else None
+        options = apply_sparse_option(options, positions, indices)
+        simplified, result_error, used_err, extra = simplify_to_target(lambda err: native_simplify_positions(positions, indices, target_index_count, err, options), target_index_count, target_error, steps=retarget_steps)
+        if extra:
+            print(f'[LOD Generator] {src.name}: overshot the target, Target Error lowered to {used_err:.4f} in {extra} pass(es)')
+        new_pos, new_faces, new_norm, new_uv, new_mat_ids, new_colors, new_importance = compact_after_simplify(positions, simplified, mat_ids=vert_mat)
+    new_src = np.unique(simplified)
+    if origin is not None:
+        new_src = origin[new_src]
+    if weights is None:
+        src_vert = None
+    elif src_vert is not None:
+        src_vert = src_vert[new_src]
+    if new_faces.shape[0] == 0:
+        if len(indices) < 3:
+            if source_index_count is not None and source_index_count >= 3:
+                raise SimplifyEmpty(f'{name}: nothing was left to simplify - duplicate removal, Voxel Remesh or Pre-prune took every triangle. Lower Pre-prune or turn it off')
+            raise SimplifyEmpty(f'{name}: the source mesh has no triangles')
+        raise SimplifiedAway(f'{name}: simplification returned 0 triangles. Lower Target Error (Prune removes whole disconnected parts once the error budget covers them) or turn Prune off')
+    finish = SimpleNamespace(do_merge=do_merge, merge_threshold=merge_threshold, use_decimate_finish=use_decimate_finish, gpu_optimize=gpu_optimize, normals_mode=normals_mode, smooth_angle=smooth_angle, flatten_panels=flatten_panels, panel_bevel_ratio=panel_bevel_ratio, smooth_normal_relax=smooth_normal_relax, texture_size=texture_size, fill_new_holes=fill_new_holes, importance_weight=importance_weight, drop_copies=drop_duplicates)
+    obj, before_tris, after_tris, report = _finish_lod(context, src, name, finish, positions=positions, indices=indices, new_pos=new_pos, new_faces=new_faces, new_norm=new_norm, new_uv=new_uv, new_mat_ids=new_mat_ids, new_colors=new_colors, new_importance=new_importance, src_vert=src_vert, old_mat=mat_ids if use_attributes else vert_mat, source_index_count=source_index_count, materials=materials, uv_info=uv_info, color_info=color_info, notes=notes, weights=weights, flat_source=flat_source, src_shape=src_shape, target_index_count=target_index_count)
+    return (obj, before_tris, after_tris, result_error, report)
+
+
+def simplify_objects_together(context, srcs, names, ratio, target_error, options, use_attributes, normal_weight, uv_weight, do_merge, merge_threshold, use_vertex_update=False, protect_uv_seams=False, use_vcolor_importance=False, importance_weight=0.5, preprune_threshold=0.0, use_multi_uv=False, normals_mode='PRESERVE', smooth_angle=0.523599, use_decimate_finish=False, importance_source='VCOLOR', importance_vgroup='', flatten_panels=False, panel_bevel_ratio=0.02, smooth_normal_relax=1.5, texture_size=0, importance_strength=0.0, drop_duplicates=False, fill_tiny_holes=False, fill_holes_span=HOLE_FILL_SPAN, fill_new_holes=False, protect_material_borders=False, preprune_budget=1.0, retarget_steps=0, skip_unwrapped_uv=False, source_scans=None, gpu_optimize=False, target_tris=0, check_shape=True, level=0, uv_by_order=True, tolerance=None, repair_uv_islands=False):
+    """srcs simplified as one mesh, then cut back into one LOD per source.
+    Merged in world space; where two parts' open edges meet, the vertices are
+    snapped onto one position, so meshoptimizer sees a seam (Kind_Seam) and
+    collapses both sides in tandem - no crack. Those vertices also carry the
+    Protect bit, which keeps them Kind_Seam under Permissive: Kind_Complex
+    collapses only along the seam too (kCanCollapse), but getComplexTarget
+    falls back to the target vertex itself when no edge loop leads to a
+    matching wedge, and that vertex can belong to the other part. Never seen
+    on the test tube; the split below refuses such a triangle either way. One
+    target and one error for the whole asset; ratio counts every part.
+    Sloppy, Voxel Remesh and the Decimate finish build vertices of their own
+    and cannot be cut back, so they are refused. repair_uv_islands runs per
+    part after the cut, where its copies cannot leave the part's rows.
+    Returns ([(obj or None, before, after, report)] per source,
+    result_error, joint report)."""
+    if use_decimate_finish:
+        raise ValueError('Sloppy, Voxel Remesh and Finish with Decimate cannot simplify parts together')
+    if tolerance is not None:
+        options |= MESHOPT_ERROR_ABSOLUTE
+        target_error = tolerance
+    scans = list(source_scans) if source_scans else [None] * len(srcs)
+    reads = [_read_source(context, src, name, use_attributes, use_multi_uv=use_multi_uv, use_vcolor_importance=use_vcolor_importance, importance_source=importance_source, importance_vgroup=importance_vgroup, skip_unwrapped_uv=skip_unwrapped_uv, source_scan=scan, drop_duplicates=drop_duplicates, level=level, fill_tiny_holes=fill_tiny_holes, fill_holes_span=fill_holes_span, snap_tol=merge_threshold if do_merge else 0.0) for src, name, scan in zip(srcs, names, scans)]
+    frames = [_part_frame(src) for src in srcs]
+    results = [None] * len(srcs)
+    live = []
+    for k, (rd, src) in enumerate(zip(reads, srcs)):
+        if frames[k][2] is None:
+            print(f'[LOD Generator] {src.name} has a zero scale and cannot be simplified with the other parts - left out')
+        elif not len(rd.indices):
+            print(f'[LOD Generator] {src.name}: ' + ('every material leaves this level (Remove Materials)' if rd.removed else 'no triangles') + ' - no LOD object for it')
+        else:
+            live.append(k)
+    if not live:
+        raise SimplifyEmpty(f'{names[0]}: no part has triangles to simplify')
+    parts = [reads[k] for k in live]
+    sizes = [len(rd.positions) for rd in parts]
+    offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    n = int(offsets[-1])
+    part_of = np.repeat(np.arange(len(parts), dtype=np.int64), sizes)
+    pos = np.empty((n, 3), dtype=np.float32)
+    for j, k in enumerate(live):
+        lin, t, _ = frames[k]
+        pos[offsets[j]:offsets[j + 1]] = parts[j].positions.astype(np.float64) @ lin.T + t
+    idx = np.concatenate([rd.indices.astype(np.int64) + offsets[j] for j, rd in enumerate(parts)]).astype(np.uint32)
+    union = {}
+    mat_u = np.zeros(n, dtype=np.int32)
+    for j, rd in enumerate(parts):
+        local = rd.mat_ids if use_attributes else rd.vert_mat
+        lut = np.array([union.setdefault(m, len(union)) for m in rd.materials or [None]], dtype=np.int32)
+        if local is not None:
+            mat_u[offsets[j]:offsets[j + 1]] = lut[np.clip(local, 0, len(lut) - 1)]
+        else:
+            mat_u[offsets[j]:offsets[j + 1]] = lut[0]
+    tris = idx.reshape(-1, 3).astype(np.int64)
+    tri_part = part_of[tris[:, 0]]
+    candidates = []
+    for j in range(len(parts)):
+        lo_, hi_ = (offsets[j], offsets[j + 1])
+        found = _border_vertices(pos[lo_:hi_], tris[tri_part == j] - lo_)
+        candidates.append(found + lo_)
+    used = np.unique(idx)
+    extent = float((pos[used].max(axis=0) - pos[used].min(axis=0)).max())
+    junction = _snap_junctions(pos, part_of, np.concatenate(candidates), JOINT_SNAP * extent)
+    target_index_count = _target_index_count(sum((rd.source_len for rd in parts)), ratio, target_tris)
+    target_index_count = min(target_index_count, len(idx))
+    if preprune_threshold > 0.0:
+        idx, used_thr, removed = apply_preprune(pos, idx, preprune_threshold, preprune_budget)
+        if removed:
+            note = '' if used_thr == preprune_threshold else f' (threshold backed off to {used_thr:.4f})'
+            print(f'[LOD Generator] {names[0]}: Pre-prune removed {removed} triangles{note}')
+        target_index_count = min(target_index_count, len(idx))
+    mask_on = [rd.use_vcolor_importance and rd.has_color for rd in parts]
+    smooth = [not rd.flat_source for rd in parts]
+    lock_parts = []
+    junction_lock = np.zeros(n, dtype=np.uint8)
+    junction_lock[junction] |= native_build.MESHOPT_VERTEX_PROTECT
+    lock_parts.append(junction_lock)
+    print(f'[LOD Generator] {names[0]}: simplifying {len(parts)} parts together, {int(junction.sum())} seam vertices between them')
+    normals_w = uvs = imp_arg = colors_m = None
+    uv_cols = [[] for _ in parts]
+    has_uv = False
+    imp_w = 0.0
+    if use_attributes:
+        if not any(smooth):
+            normal_weight = 0.0
+        normals_w = np.zeros((n, 3), dtype=np.float32)
+        for j, k in enumerate(live):
+            if smooth[j]:
+                normals_w[offsets[j]:offsets[j + 1]] = _unit_rows(parts[j].normals.astype(np.float64) @ frames[k][2])
+        others = 3 + 0 + 1
+        if not uv_by_order:
+            uv_names = []
+            for rd in parts:
+                for nm in rd.uv_info['names']:
+                    if nm not in uv_names:
+                        uv_names.append(nm)
+            if 2 * len(uv_names) + others > MAX_ATTRIBUTE_COLUMNS:
+                print(f'[LOD Generator] {names[0]}: {len(uv_names)} differently named UV maps across the parts - matched by position instead (meshoptimizer takes {MAX_ATTRIBUTE_COLUMNS} attribute columns)')
+                uv_by_order = True
+        for j, rd in enumerate(parts):
+            uv_cols[j] = list(range(2 * len(rd.uv_info['names']))) if uv_by_order else [c for nm in rd.uv_info['names'] for c in (2 * uv_names.index(nm), 2 * uv_names.index(nm) + 1)]
+        width = max((max(c) + 1 for c in uv_cols if c), default=0)
+        has_uv = width > 0
+        uvs = np.zeros((n, max(width, 2)), dtype=np.float32)
+        for j, rd in enumerate(parts):
+            if uv_cols[j]:
+                uvs[offsets[j]:offsets[j + 1], uv_cols[j]] = rd.uvs
+        if any(mask_on):
+            imp_arg = np.zeros(n, dtype=np.float32)
+            for j, rd in enumerate(parts):
+                if mask_on[j]:
+                    imp_arg[offsets[j]:offsets[j + 1]] = rd.importance
+            imp_w = importance_weight
+        if (protect_uv_seams or protect_material_borders) and options & native_build.MESHOPT_PERMISSIVE:
+            lock_parts.append(build_seam_protect_lock(pos, uvs, has_uv, mat_u, protect_uv=protect_uv_seams, protect_material=protect_material_borders))
+        if imp_arg is not None:
+            lock_parts.append(build_importance_priority(imp_arg, importance_strength))
+    vertex_lock = None
+    for part in lock_parts:
+        if part is not None:
+            vertex_lock = part if vertex_lock is None else vertex_lock | part
+    src_shape = shape_extent(pos, idx) if check_shape else None
+    options = apply_sparse_option(options, pos, idx)
+    out_pos, out_norm, out_uv, out_col = (pos, normals_w, uvs, None)
+    if use_attributes and use_vertex_update:
+        held = {}
+
+        def _update_call(err):
+            up, simp, un, uu, uc, res = native_simplify_with_update(pos, normals_w, uvs, has_uv, idx, target_index_count, err, options, normal_weight, uv_weight, vertex_lock=vertex_lock, importance=imp_arg, importance_weight=imp_w)
+            held[id(simp)] = (simp, up, un, uu, uc)
+            return (simp, res)
+        simplified, result_error, used_err, extra = simplify_to_target(_update_call, target_index_count, target_error, steps=retarget_steps)
+        _, out_pos, out_norm, out_uv, out_col = held[id(simplified)]
+    else:
+        if use_attributes:
+
+            def _call(err):
+                return native_simplify_attributes(pos, normals_w, uvs, has_uv, idx, target_index_count, err, options, normal_weight, uv_weight, vertex_lock=vertex_lock, importance=imp_arg, importance_weight=imp_w)
+        else:
+            zero = np.zeros((n, 3), dtype=np.float32)
+
+            def _call(err):
+                return native_simplify_attributes(pos, zero, None, False, idx, target_index_count, err, options, 0.0, 0.0, vertex_lock=vertex_lock)
+        simplified, result_error, used_err, extra = simplify_to_target(_call, target_index_count, target_error, steps=retarget_steps)
+    if extra:
+        print(f'[LOD Generator] {names[0]}: overshot the target, Target Error lowered to {used_err:.4f} in {extra} pass(es)')
+    mixed = _spanning_triangles(simplified, part_of)
+    if mixed:
+        raise RuntimeError(f'{mixed} triangles came out spanning two parts - the seam between them was not held')
+    unique_idx, inverse = np.unique(simplified, return_inverse=True)
+    new_pos_m = np.asarray(out_pos, dtype=np.float32)[unique_idx]
+    new_faces_m = inverse.ravel().astype(np.uint32).reshape(-1, 3)
+    if not len(new_faces_m):
+        raise SimplifiedAway(f'{names[0]}: simplification returned 0 triangles. Lower Target Error (Prune removes whole disconnected parts once the error budget covers them) or turn Prune off')
+    finish = SimpleNamespace(do_merge=do_merge, merge_threshold=merge_threshold, use_decimate_finish=False, gpu_optimize=gpu_optimize, normals_mode=normals_mode, smooth_angle=smooth_angle, flatten_panels=flatten_panels, panel_bevel_ratio=panel_bevel_ratio, smooth_normal_relax=smooth_normal_relax, texture_size=texture_size, fill_new_holes=fill_new_holes, importance_weight=importance_weight, drop_copies=drop_duplicates)
+    bounds = np.searchsorted(unique_idx, offsets)
+    face_part = part_of[unique_idx[new_faces_m[:, 0]]]
+    old_tris = idx.reshape(-1, 3).astype(np.int64)
+    old_part = part_of[old_tris[:, 0]]
+    part_area = np.zeros(len(live))
+    if texture_size:
+        tri = new_pos_m[new_faces_m.astype(np.int64)].astype(np.float64)
+        np.add.at(part_area, face_part, 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1))
+    built = []
+    try:
+        for j, k in enumerate(live):
+            rd, src = (parts[j], srcs[k])
+            a, b = (int(bounds[j]), int(bounds[j + 1]))
+            faces = new_faces_m[face_part == j].astype(np.int64) - a
+            if not len(faces):
+                print(f'[LOD Generator] {src.name}: nothing left of this part at this level - no LOD object for it')
+                results[k] = (None, rd.source_len // 3, 0, {'retention': None, 'notes': rd.notes, 'shape': None, 'folds': 0, 'fold_share': 0.0, 'flat': rd.flat_source})
+                continue
+            lin, t, inv = frames[k]
+            glob = unique_idx[a:b]
+            loc = glob - offsets[j]
+            local = rd.positions[loc].astype(np.float32, copy=True)
+            moved = np.any(new_pos_m[a:b] != pos[glob], axis=1)
+            if moved.any():
+                local[moved] = (new_pos_m[a:b][moved].astype(np.float64) - t) @ inv.T
+            norm = uv = mat = col = imp = None
+            if use_attributes:
+                if out_norm is normals_w or not normal_weight or (not smooth[j]):
+                    norm = rd.normals[loc]
+                else:
+                    norm = _unit_rows(out_norm[glob].astype(np.float64) @ lin).astype(np.float32)
+                if rd.has_uv:
+                    uv = out_uv[glob][:, uv_cols[j]]
+                mat = rd.mat_ids[loc]
+                if rd.colors_arg is not None:
+                    col = rd.colors[loc].copy()
+                if mask_on[j]:
+                    imp = rd.importance[loc]
+            elif rd.vert_mat is not None:
+                mat = rd.vert_mat[loc]
+            src_vert = None if rd.weights is None else rd.src_vert[loc]
+            part_idx = (old_tris[old_part == j] - offsets[j]).ravel()
+            if uv is not None and _repair_applies(repair_uv_islands, True, options, protect_uv_seams):
+                judge = local
+                fixed = None
+                try:
+                    fixed = repair_torn_uv_islands(rd.positions, part_idx, rd.uvs, faces, loc, judge, uv)
+                except Exception as exc:
+                    print(f'[LOD Generator] {names[k]}: UV island repair failed: {exc}')
+                    traceback.print_exc()
+                if fixed is not None and fixed[3]:
+                    copy = fixed[1]
+                    faces = fixed[0].reshape(-1, 3).astype(np.int64)
+                    uv, local, norm, mat = (fixed[2], local[copy], norm[copy], mat[copy])
+                    col = col[copy] if col is not None else None
+                    imp = imp[copy] if imp is not None else None
+                    src_vert = src_vert[copy] if src_vert is not None else None
+                    print(f'[LOD Generator] {names[k]}: Repair UV Islands re-read {fixed[3]} corners on {fixed[4]} triangles')
+            finish.texture_area_scale = float(part_area.sum() / part_area[j]) if part_area[j] > 0.0 else 1.0
+            obj, before, after, report = _finish_lod(context, src, names[k], finish, positions=rd.positions, indices=part_idx, new_pos=local, new_faces=faces.astype(np.uint32), new_norm=norm, new_uv=uv, new_mat_ids=mat, new_colors=col, new_importance=imp, src_vert=src_vert, old_mat=rd.mat_ids if use_attributes else rd.vert_mat, source_index_count=rd.source_len, materials=rd.materials, uv_info=rd.uv_info, color_info=rd.color_info, notes=rd.notes, weights=rd.weights, flat_source=rd.flat_source, src_shape=None, target_index_count=len(faces) * 3)
+            built.append(obj)
+            if report['retention'] is None and rd.materials:
+                first = rd.materials[0]
+                report['retention'] = [(first.name if first is not None else '', len(part_idx) // 3, after)]
+            results[k] = (obj, before, after, report)
+    except Exception:
+        for obj in built:
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+        raise
     shape = None
     if src_shape is not None:
         try:
-            shape = shape_loss(src_shape,
-                               shape_extent(*mesh_to_position_buffers(obj.data)))
+            chunks, faces_all, base = ([], [], 0)
+            for obj in built:
+                p, i = mesh_to_position_buffers(obj.data)
+                m = np.array(obj.matrix_world, dtype=np.float64)
+                chunks.append(p.astype(np.float64) @ m[:3, :3].T + m[:3, 3])
+                faces_all.append(i.astype(np.int64) + base)
+                base += len(p)
+            if chunks:
+                shape = shape_loss(src_shape, shape_extent(np.concatenate(chunks), np.concatenate(faces_all)))
             if shape is not None:
-                # Every level, not only when the panel complains: the
-                # thresholds still want a sweep, and the numbers behind a
-                # notice - or behind its absence - are read here.
-                vol = ("volume n/a (thin shell)" if shape["thin"] else
-                       "volume n/a (error bar too wide)" if shape["volume"] is None
-                       else f"volume {-100.0 * shape['volume']:+.1f}% "
-                            f"+-{100.0 * shape['uncertainty']:.1f}")
-                print(f"[LOD Generator] {obj.name} shape: {vol}, "
-                      f"box {-100.0 * shape['axis']:+.1f}%, "
-                      f"boundary shift {100.0 * shape['boundary']:.2f}% of area")
+                vol = 'volume n/a (thin shell)' if shape['thin'] else 'volume n/a (error bar too wide)' if shape['volume'] is None else f"volume {-100.0 * shape['volume']:+.1f}% +-{100.0 * shape['uncertainty']:.1f}"
+                print(f"[LOD Generator] {names[0]} with its parts shape: {vol}, box {-100.0 * shape['axis']:+.1f}%, boundary shift {100.0 * shape['boundary']:.2f}% of area")
         except Exception as exc:
-            print(f"[LOD Generator] Shape check skipped on {obj.name}: {exc}")
-
-    # Diagnostics only, and it must stay that way: a raise in here would come
-    # out as "No LODs were generated" on a level that generated perfectly
-    # well, which is exactly what happened when this read the freed mesh.
-    retention = None
-    stuck, stuck_share = [], 0.0
-    try:
-        if src_slot_tris is not None:
-            retention = {"gave": src_slot_tris,
-                         "got": _slot_triangle_counts(obj.data, n_slots)}
-        gone = materials_gone(retention, materials)
-        if gone:
-            notes.append(("gone", ", ".join(gone)))
-            print(f"[LOD Generator] {obj.name}: no triangles left for "
-                  f"{len(gone)} material(s): {', '.join(gone)}")
-        stuck, stuck_share = stuck_materials(retention, materials)
-        if stuck:
-            named = ", ".join("%s %.0f%%" % (nm, 100.0 * share)
-                              for nm, _, share in stuck)
-            print(f"[LOD Generator] {obj.name}: {named} did not "
-                  f"collapse - {stuck_share * 100:.1f}% of the level")
-    except Exception as exc:
-        print(f"[LOD Generator] material report skipped on {obj.name}: {exc}")
-    report = {"notes": notes, "retention": retention,
-              "stuck": stuck, "stuck_share": stuck_share, "shape": shape}
-
-    return obj, before_tris, after_tris, result_error, report
+            print(f'[LOD Generator] Shape check skipped on {names[0]}: {exc}')
+    notes = []
+    for r in results:
+        for code in r[3]['notes'] if r is not None else ():
+            if code not in notes:
+                notes.append(code)
+    if any(mask_on) and 'mask_missing' in notes:
+        notes.remove('mask_missing')
+    folded = [r[3] for r in results if r is not None and r[3]['folds']]
+    joint = {'retention': _merge_retention((r[3]['retention'] for r in results if r is not None)), 'notes': notes, 'shape': shape, 'folds': sum((r['folds'] for r in folded)), 'folded_parts': sorted(((names[k], r[3]['folds'], r[3]['fold_share']) for k, r in enumerate(results) if r is not None and r[3]['folds']), key=lambda item: -item[2]), 'flat': bool(folded) and all((r['flat'] for r in folded))}
+    joint["omitted_parts"] = [k for k, rd in enumerate(reads)
+                              if rd.removed and not len(rd.indices)]
+    return (results, result_error, joint)

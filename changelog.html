@@ -7,6 +7,7 @@
 <title>SimplyFive — Changelog / История изменений</title>
 <style>
   :root{
+    color-scheme:dark;
     --bg:#0f1319; --surface:#191f29; --line:#2a3140; --line-soft:#222a37;
     --text:#d9dee7; --text-dim:#8a92a2; --accent:#2f7ff2; --accent-2:#35c6ff;
     --accent-ink:#04101f; --warn:#e0a030; --good:#3ec98a;
@@ -14,14 +15,6 @@
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
     --mono:ui-monospace,"SF Mono","JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace;
   }
-  @media (prefers-color-scheme:light){
-    :root{--bg:#f2f5f9;--surface:#ffffff;--line:#dbe1ea;--line-soft:#e6ebf2;
-      --text:#14203a;--text-dim:#56617a;--accent:#1f6fe0;--accent-2:#109fdc;--accent-ink:#fff;}
-  }
-  :root[data-theme="dark"]{--bg:#0f1319;--surface:#191f29;--line:#2a3140;--line-soft:#222a37;
-    --text:#d9dee7;--text-dim:#8a92a2;--accent:#2f7ff2;--accent-2:#35c6ff;--accent-ink:#04101f;}
-  :root[data-theme="light"]{--bg:#f2f5f9;--surface:#ffffff;--line:#dbe1ea;--line-soft:#e6ebf2;
-    --text:#14203a;--text-dim:#56617a;--accent:#1f6fe0;--accent-2:#109fdc;--accent-ink:#fff;}
 
   *{box-sizing:border-box;}
   body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);
@@ -97,6 +90,7 @@
      column width and turned it to mush */
   figure.ph img{display:block;width:auto;max-width:100%;height:auto;margin:0 auto;
     border:1px solid var(--line);border-radius:var(--radius);}
+  figure.ph video{display:block;width:100%;height:auto;margin:0 auto;border:1px solid var(--line);border-radius:var(--radius);}
   figure.ph figcaption{margin-top:7px;color:var(--text-dim);font-size:.85rem;text-align:center;}
   figure.ph:not(.missing) figcaption:empty{display:none;}
   figure.ph.missing figcaption{border:1px dashed var(--line);border-radius:var(--radius);padding:18px;
@@ -129,9 +123,17 @@
 
   footer{margin-top:64px;padding-top:20px;border-top:1px solid var(--line);
     color:var(--text-dim);font-size:.85rem;}
+
+  /* Landing's LOD mesh in the side gutters: fixed behind the page, faded out under the 900px text column. */
+  .side-mesh{position:fixed;inset:0;z-index:-1;pointer-events:none;display:none;
+    -webkit-mask-image:linear-gradient(to right,#000 0,#000 calc(50% - 620px),transparent calc(50% - 470px),transparent calc(50% + 470px),#000 calc(50% + 620px));
+    mask-image:linear-gradient(to right,#000 0,#000 calc(50% - 620px),transparent calc(50% - 470px),transparent calc(50% + 470px),#000 calc(50% + 620px));}
+  @media (min-width:1280px){.side-mesh{display:block;}}
 </style>
 </head>
 <body data-edition="light">
+<canvas class="side-mesh" aria-hidden="true" data-cell="24" data-radius="300" data-levels="3"></canvas>
+
 
 <header class="top">
   <div class="top-in">
@@ -174,10 +176,267 @@
   <!-- ============================================================= -->
 
   <article class="rel">
+    <h2 id="v1-5-0"><span class="ver">v1.5.0</span> <span class="date">2026-11-22</span> <span class="cur"><span data-l="en">current</span><span data-l="ru">актуальная</span><span data-l="de">aktuell</span><span data-l="es">actual</span><span data-l="ja">最新</span><span data-l="zh">当前</span></span></h2>
+    <section>
+      <h3><span data-l="en">🆕 Added</span><span data-l="ru">🆕 Добавлено</span><span data-l="de">🆕 Neu</span><span data-l="es">🆕 Novedades</span><span data-l="ja">🆕 追加</span><span data-l="zh">🆕 新增</span></h3>
+      <ul class="changes">
+        <li>
+          <span data-l="en"><b>Simplify Parts Together.</b> Simplify a model’s parts as one assembly. For example, a car body and its wheels share a triangle budget, so the level of detail is more consistent across the car. The parts stay separate objects.</span>
+          <span data-l="ru"><b>Simplify Parts Together.</b> Части модели можно упрощать как одну сборку. Например, кузов и колёса машины делят общий бюджет треугольников, поэтому уровень детализации получается более равномерным. В Blender каждая часть остаётся отдельным объектом.</span>
+          <span data-l="de"><b>Simplify Parts Together.</b> Die Teile einer Baugruppe teilen sich ein Dreiecksbudget. So bleiben etwa Karosserie und Räder eines Autos ähnlich detailliert. Jedes Teil bleibt ein eigenes Objekt.</span>
+          <span data-l="es"><b>Simplify Parts Together.</b> Las piezas de un conjunto comparten un presupuesto de triángulos. Así, por ejemplo, la carrocería y las ruedas de un coche mantienen un nivel de detalle más uniforme. Cada pieza sigue siendo un objeto independiente.</span>
+          <span data-l="ja"><b>Simplify Parts Together.</b> 複数のパーツを一組として簡略化できます。例えば車体と車輪で三角形数の予算を共有すると、車全体でディテールのばらつきが減ります。各パーツは個別のオブジェクトのままです。</span>
+          <span data-l="zh"><b>Simplify Parts Together.</b> 把多个部件作为一个整体简化。例如，车身和车轮共用三角面预算，整车的细节水平更一致，各部件仍保留为独立物体。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/abc357b4-d6bd-4c80-9a98-542dc539a2f7" width="3310" height="1038" loading="lazy" alt="Aircraft LODs simplified separately and together"><figcaption><span data-l="en">On the left, each part was simplified separately. On the right, Simplify Parts Together allocates a shared triangle budget across the aircraft, keeping the level of detail more consistent at nearly the same total triangle count.</span><span data-l="ru">Слева части самолёта упрощены по отдельности. Справа Simplify Parts Together распределяет общий бюджет между деталями. При почти одинаковом числе треугольников детализация получается равномернее.</span><span data-l="de">Links wurden die Teile einzeln vereinfacht. Rechts verteilt Simplify Parts Together bei fast gleicher Gesamtzahl die Dreiecke gleichmäßiger auf das Flugzeug.</span><span data-l="es">A la izquierda, cada pieza se simplificó por separado. A la derecha, Simplify Parts Together reparte el presupuesto del avión y mantiene un detalle más uniforme con casi el mismo total de triángulos.</span><span data-l="ja">左は各パーツを個別に簡略化した結果。右は Simplify Parts Together で機体全体に予算を配分した結果です。総三角形数がほぼ同じでも細部のばらつきが減ります。</span><span data-l="zh">左图为各部件分别简化的结果。右图使用 Simplify Parts Together 分配整架飞机的三角面预算，在总数基本相同的情况下，各部件的细节更均衡。</span></figcaption></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Remove Materials.</b> Drop details such as decals, headlight glass, or small pieces of an interior from distant LODs. Pick a material and the first level where its faces should disappear. The faces are removed from that level and every level after it.</span>
+          <span data-l="ru"><b>Remove Materials.</b> Выберите материал и первый LOD, на котором должны исчезнуть его грани. Так на дальних уровнях можно убрать декали, стёкла фар или мелкие детали салона. Правило действует и на все последующие уровни.</span>
+          <span data-l="de"><b>Remove Materials.</b> Für jedes Material lässt sich die erste Stufe wählen, ab der seine Flächen entfallen. So verschwinden etwa Aufkleber, Scheinwerferglas oder kleine Innenraumteile auf allen weiter entfernten LODs.</span>
+          <span data-l="es"><b>Remove Materials.</b> Elige un material y el primer LOD en el que deben desaparecer sus caras. Sirve para retirar calcomanías, el cristal de los faros o piezas pequeñas del interior desde ese nivel en adelante.</span>
+          <span data-l="ja"><b>Remove Materials.</b> マテリアルごとに、その面を取り除く最初の LOD を選べます。遠距離で見えないデカール、ヘッドライトのガラス、内装の小物などを、そのレベル以降で省けます。</span>
+          <span data-l="zh"><b>Remove Materials.</b> 为材质指定首次移除其表面的 LOD。从这一级起，后续各级都可省去贴花、车灯玻璃或小块内饰等远处看不清的细节。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Distance targets.</b> Set a viewing distance in metres. The amount of simplification depends on how large the model appears on screen, with a geometric error of about one pixel as the target. The defaults correspond to 2560 × 1440 at 16:9 and a 60° vertical field of view. You can change the screen height and field of view in Preferences.</span>
+          <span data-l="ru"><b>Цель по расстоянию.</b> Задайте дистанцию просмотра в метрах. Детализация рассчитывается по размеру модели на экране с ориентиром на геометрическое отклонение примерно в один пиксель. По умолчанию используются высота 1440 пикселей (2560 × 1440 при 16:9) и вертикальный угол обзора 60°. Оба значения можно изменить в Preferences.</span>
+          <span data-l="de"><b>Betrachtungsabstand als Ziel.</b> Geben Sie einen Abstand in Metern an. Maßgeblich ist die Größe des Modells auf dem Bildschirm, mit etwa einem Pixel geometrischer Abweichung als Ziel. Die Vorgaben entsprechen 2560 × 1440 bei 16:9 und 60° vertikalem Sichtfeld. Bildschirmhöhe und Sichtfeld lassen sich in den Preferences ändern.</span>
+          <span data-l="es"><b>Objetivo por distancia.</b> Introduce la distancia de observación en metros. La simplificación tiene en cuenta el tamaño del modelo en pantalla y busca una desviación geométrica de aproximadamente un píxel. Los valores iniciales corresponden a 2560 × 1440 en 16:9 y un campo de visión vertical de 60°. Puedes ajustar la altura de pantalla y el campo de visión en Preferences.</span>
+          <span data-l="ja"><b>表示距離を目標に指定.</b> モデルを見る距離をメートルで入力します。画面上の大きさを基に、形状のずれが約 1 ピクセルに収まるよう簡略化します。初期値は 16:9 で 2560 × 1440、垂直画角 60° に相当します。画面の高さと画角は Preferences で変更できます。</span>
+          <span data-l="zh"><b>按观察距离设定目标.</b> 输入以米为单位的观察距离，按模型在屏幕上的大小计算简化程度，以约一个像素的几何偏差为目标。默认值对应 16:9、2560 × 1440 的画面和 60° 垂直视野角。屏幕高度和视野角均可在 Preferences 中调整。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Switch LODs by viewport distance.</b> Move closer to or farther from the model in Blender to see where the levels switch. LODs generated for a distance use that value automatically. For percentage and triangle-count targets, you can set the switch distance manually.</span>
+          <span data-l="ru"><b>Переключение LOD по расстоянию во вьюпорте.</b> Приближайтесь к модели и отдаляйтесь от неё, чтобы проверить переходы между уровнями в Blender. Для LOD, построенного по расстоянию, дистанция подставляется автоматически. Для целей в процентах или треугольниках её можно задать вручную.</span>
+          <span data-l="de"><b>LOD-Wechsel nach Abstand im Viewport.</b> Nähern Sie sich dem Modell oder bewegen Sie sich davon weg, um die Übergänge zu prüfen. In Metern erzeugte Stufen übernehmen ihren Zielabstand. Bei Prozent- und Dreieckszielen lässt er sich von Hand festlegen.</span>
+          <span data-l="es"><b>Cambio de LOD por distancia en el visor.</b> Acércate al modelo o aléjate para comprobar las transiciones. Los LOD generados en metros toman su distancia objetivo como umbral. Para objetivos en porcentajes o triángulos, puedes ajustarlo a mano.</span>
+          <span data-l="ja"><b>ビューポートの距離で LOD を切り替え.</b> Blender でモデルに近づいたり離れたりして切り替わりを確認できます。メートル指定で生成した LOD は目標距離を引き継ぎます。割合や三角形数で生成した場合は手動で指定できます。</span>
+          <span data-l="zh"><b>按视口距离切换 LOD.</b> 在 Blender 中拉近或拉远视图即可检查过渡。在以米为目标生成的层级中，切换距离会取用目标距离；按百分比或三角面数生成时可手动设置。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Fill Holes.</b> Close small openings in the source mesh or enable a separate option to fill holes created during simplification. You can set the maximum size of the source openings to fill.</span>
+          <span data-l="ru"><b>Fill Holes.</b> Заполняет небольшие отверстия исходной модели до заданного размера. Отдельная настройка закрывает отверстия, которые появились уже при упрощении.</span>
+          <span data-l="de"><b>Fill Holes.</b> Schließt vorhandene Öffnungen bis zur eingestellten Größe. Eine separate Option schließt Löcher, die beim Vereinfachen entstehen.</span>
+          <span data-l="es"><b>Fill Holes.</b> Rellena aberturas de la malla original hasta el tamaño que indiques. Una opción independiente cierra los agujeros que se forman al simplificar.</span>
+          <span data-l="ja"><b>Fill Holes.</b> 元のメッシュの小さな穴を、指定した大きさまで塞ぎます。簡略化で新たに生じた穴を塞ぐ設定もあります。</span>
+          <span data-l="zh"><b>Fill Holes.</b> 填补源网格上小于指定尺寸的孔洞。另有独立选项用于填补简化过程中新产生的孔洞。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/0d1e1e9a-80e1-4347-89b6-11834bf6daf1" width="1768" height="750" loading="lazy" alt="Mesh opening before and after Fill Holes"></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Collections per LOD level.</b> Automatically group all objects at the same LOD level into a collection. This can help when preparing models for export, including MSFS assets.</span>
+          <span data-l="ru"><b>Коллекция для каждого LOD.</b> Объекты одного уровня можно автоматически собрать в отдельную коллекцию. Это удобно, например, при подготовке моделей для MSFS.</span>
+          <span data-l="de"><b>Eine Collection pro LOD-Stufe.</b> Objekte derselben Stufe lassen sich automatisch in einer Collection sammeln, etwa für die Vorbereitung von MSFS-Modellen.</span>
+          <span data-l="es"><b>Una colección por nivel de LOD.</b> Agrupa automáticamente los objetos de cada nivel en una colección. Resulta práctico al preparar modelos para exportar, por ejemplo para MSFS.</span>
+          <span data-l="ja"><b>LOD ごとのコレクション.</b> 同じレベルのオブジェクトを自動で同じコレクションにまとめます。MSFS などへの書き出し準備に使えます。</span>
+          <span data-l="zh"><b>按 LOD 级别创建集合.</b> 自动把同一级别的物体放入同一个集合，方便为 MSFS 等平台准备导出模型。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Remove a level from the configuration.</b> Remove an intermediate LOD from its menu and the settings for the following levels shift up automatically. Existing LOD objects stay in the scene.</span>
+          <span data-l="ru"><b>Удаление уровня из цепочки.</b> Промежуточный LOD можно убрать через меню его имени. Настройки следующих уровней сдвинутся на одну позицию. Уже созданные объекты останутся в сцене.</span>
+          <span data-l="de"><b>Stufe aus der Kette entfernen.</b> Über das Namensmenü lässt sich eine Zwischenstufe entfernen. Die Einstellungen der folgenden Stufen rücken auf. Bereits erzeugte Objekte bleiben erhalten.</span>
+          <span data-l="es"><b>Quitar un nivel de la cadena.</b> Elimina un nivel intermedio desde el menú de su nombre. Los ajustes de los niveles siguientes suben una posición y los objetos ya generados se conservan.</span>
+          <span data-l="ja"><b>中間レベルの削除.</b> レベル名のメニューから中間の LOD を外すと、後続レベルの設定が繰り上がります。生成済みのオブジェクトはシーンに残ります。</span>
+          <span data-l="zh"><b>移除中间层级.</b> 通过层级名称菜单移除中间一级，后续各级的设置会自动前移。已经生成的物体仍保留在场景中。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/81a02fa7-da36-48db-b6fb-f21c445756c4" width="423" height="192" loading="lazy" alt="Remove LOD command in the level name menu"></figure>
+        </li>
+      </ul>
+    </section>
+    <section>
+      <h3><span data-l="en">⚙️ Changed</span><span data-l="ru">⚙️ Изменено</span><span data-l="de">⚙️ Änderungen</span><span data-l="es">⚙️ Cambios</span><span data-l="ja">⚙️ 変更</span><span data-l="zh">⚙️ 改进</span></h3>
+      <ul class="changes">
+        <li>
+          <span data-l="en"><b>Better UV handling in aggressive presets.</b> Heavy simplification can leave a triangle with UV corners on different islands, stretching the texture across the gap. The affected UVs are repaired using the source layout. This runs automatically in Very Aggressive.</span>
+          <span data-l="ru"><b>Улучшена работа с UV в агрессивных пресетах.</b> При сильном упрощении углы одного треугольника могут попасть на разные UV-островки, и текстура растянется между ними. Такие участки исправляются по исходной развёртке. В Very Aggressive это происходит автоматически.</span>
+          <span data-l="de"><b>UV-Korrektur bei aggressiver Vereinfachung.</b> Landen die UV-Ecken eines Dreiecks auf verschiedenen Inseln, spannt sich die Textur dazwischen. Die Korrektur verwendet das ursprüngliche UV-Layout. In Very Aggressive läuft sie automatisch.</span>
+          <span data-l="es"><b>Mejoras en las UV de los presets agresivos.</b> Al simplificar mucho, las esquinas UV de un triángulo pueden acabar en islas distintas y estirar la textura entre ellas. Las coordenadas se corrigen a partir de las UV originales. En Very Aggressive la corrección es automática.</span>
+          <span data-l="ja"><b>強い簡略化での UV 処理を改善.</b> 三角形の UV コーナーが別々のアイランドに入ると、間のテクスチャが引き伸ばされます。元の UV 配置を参照してこうした箇所を修正します。Very Aggressive では自動で適用されます。</span>
+          <span data-l="zh"><b>改进激进预设下的 UV 处理.</b> 大幅简化可能导致一个三角面的角点落入不同 UV 岛，纹理因此在岛之间拉伸。现在可按原始展开修复这些 UV。Very Aggressive 会自动执行修复。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/17e1c7b7-4b9c-4be7-a1d9-76b62c96255b" width="1200" height="557" loading="lazy" alt="Scanned model before and after UV repair"><figcaption><span data-l="en">Example using a scanned model with a very poor UV layout.</span><span data-l="ru">На примере модели скана с очень плохой UV-развёрткой.</span><span data-l="de">Beispiel eines gescannten Modells mit sehr schlechtem UV-Layout.</span><span data-l="es">Ejemplo con un modelo escaneado cuyo desplegado UV tiene muchos problemas.</span><span data-l="ja">UV 配置の状態が非常に悪いスキャンモデルでの例。</span><span data-l="zh">示例采用 UV 展开质量很差的扫描模型。</span></figcaption></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>UI refactoring.</b></span>
+          <span data-l="ru"><b>Рефакторинг UI.</b></span>
+          <span data-l="de"><b>Überarbeitung der Benutzeroberfläche.</b></span>
+          <span data-l="es"><b>Refactorización de la interfaz.</b></span>
+          <span data-l="ja"><b>UI のリファクタリング.</b></span>
+          <span data-l="zh"><b>界面重构.</b></span>
+        </li>
+        <li>
+          <span data-l="en"><b>Four new interface languages.</b> German, Spanish, Japanese, and Simplified Chinese. Both interface text and detailed tooltips are translated. You can enable either or both in Blender’s language settings.</span>
+          <span data-l="ru"><b>Четыре новых языка.</b> Добавлены немецкий, испанский, японский и упрощённый китайский. Переведены строки интерфейса и подробные подсказки. В языковых настройках Blender их перевод можно включать по отдельности.</span>
+          <span data-l="de"><b>Vier neue Sprachen.</b> Deutsch, Spanisch, Japanisch und vereinfachtes Chinesisch stehen für die Oberfläche und die ausführlichen Tooltips zur Verfügung. Beide Übersetzungen lassen sich in Blender getrennt aktivieren.</span>
+          <span data-l="es"><b>Cuatro idiomas nuevos.</b> Alemán, español, japonés y chino simplificado. Se han traducido tanto los textos de la interfaz como las descripciones detalladas. Sus traducciones pueden activarse por separado en las preferencias de idioma de Blender.</span>
+          <span data-l="ja"><b>4 言語を追加.</b> ドイツ語、スペイン語、日本語、中国語（簡体字）に対応しました。UI テキストと詳しいツールチップの両方を翻訳しています。Blender の言語設定でそれぞれ個別に有効にできます。</span>
+          <span data-l="zh"><b>新增四种语言.</b> 新增德语、西班牙语、日语和简体中文。界面文字和详细工具提示均已翻译，可在 Blender 语言设置中分别启用。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/f95f166d-500b-4b6c-a424-db53cb20da1f" width="2172" height="724" loading="lazy" alt="German, Spanish, Japanese and Simplified Chinese interface languages"></figure>
+        </li>
+      </ul>
+    </section>
+    <section>
+      <h3><span data-l="en">🐞 Fixed</span><span data-l="ru">🐞 Исправлено</span><span data-l="de">🐞 Fehlerbehebungen</span><span data-l="es">🐞 Correcciones</span><span data-l="ja">🐞 修正</span><span data-l="zh">🐞 修复</span></h3>
+      <ul class="changes">
+        <li>
+          <span data-l="en"><b>Failed LOD rebuilds preserve the previous level.</b> The existing LOD is replaced only after the new one is built successfully.</span>
+          <span data-l="ru"><b>Неудачная пересборка сохраняет готовый LOD.</b> Предыдущий уровень заменяется только после успешной генерации нового.</span>
+          <span data-l="de"><b>Vorhandenes LOD bleibt bei Fehlern erhalten.</b> Ein neu erzeugtes LOD ersetzt seinen Vorgänger erst nach erfolgreicher Generierung.</span>
+          <span data-l="es"><b>Se conserva el LOD si falla la regeneración.</b> El nivel anterior solo se reemplaza cuando termina de generarse el nuevo.</span>
+          <span data-l="ja"><b>再生成失敗時に既存の LOD を保持.</b> 新しい LOD が正常に生成されてから、以前のレベルを置き換えます。</span>
+          <span data-l="zh"><b>重新生成失败时保留原 LOD.</b> 只有新层级成功生成后才会替换原有层级。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Cracks along seams on distant LODs.</b> With Merge by Distance enabled, nearby border vertices are snapped together before simplification so small gaps in the source mesh don’t open into visible cracks.</span>
+          <span data-l="ru"><b>Щели на стыках дальних LOD.</b> При включённом Merge by Distance близкие вершины по краям стыка совмещаются до упрощения. Небольшие зазоры исходной сетки больше не раскрываются в заметные щели.</span>
+          <span data-l="de"><b>Spalten an entfernten LODs.</b> Mit Merge by Distance werden nahe Randpunkte vor der Vereinfachung zusammengeführt. Kleine Lücken an Übergängen im Ausgangsmesh werden so nicht zu sichtbaren Rissen.</span>
+          <span data-l="es"><b>Grietas en las uniones de los LOD lejanos.</b> Con Merge by Distance se juntan los vértices cercanos en los bordes antes de simplificar, evitando que pequeñas separaciones de la malla original se conviertan en grietas visibles.</span>
+          <span data-l="ja"><b>遠距離 LOD の継ぎ目の割れを修正.</b> Merge by Distance がオンの場合、簡略化前に境界上の近接頂点を合わせます。元のわずかな隙間が目立つ割れに広がる問題を修正しました。</span>
+          <span data-l="zh"><b>修复远处 LOD 接缝处的裂口.</b> 启用 Merge by Distance 后，会在简化前对齐接缝两侧相近的边界顶点，避免源网格中的细缝扩大成可见裂口。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Optimize for GPU preserves vertex attachments.</b> Hook modifiers and objects parented to vertices stay attached to the correct vertices after reordering.</span>
+          <span data-l="ru"><b>Optimize for GPU сохраняет привязки к вершинам.</b> После переупорядочивания вершин модификаторы Hook и привязанные к вершинам объекты остаются на своих местах.</span>
+          <span data-l="de"><b>Optimize for GPU erhält Vertex-Bindungen.</b> Hook-Modifier und an Vertices gebundene Objekte bleiben beim Umsortieren den richtigen Punkten zugeordnet.</span>
+          <span data-l="es"><b>Optimize for GPU conserva los vínculos a vértices.</b> Al reordenar los vértices, los modificadores Hook y los objetos emparentados a vértices siguen asociados a los puntos correctos.</span>
+          <span data-l="ja"><b>Optimize for GPU で頂点への関連付けを維持.</b> 頂点を並べ替えても、フックモディファイアーと頂点にペアレントされたオブジェクトが正しい頂点に追従します。</span>
+          <span data-l="zh"><b>Optimize for GPU 保留顶点绑定.</b> 顶点重新排序后，Hook 修改器和以顶点为父级的物体仍绑定到正确的顶点。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>LOD settings are locked in all Blender windows during generation.</b> A second window can no longer change the settings while a run is in progress.</span>
+          <span data-l="ru"><b>Блокировка настроек во всех окнах Blender.</b> Во время генерации настройки LOD блокируются. Изменения во втором окне больше не могут сбить запущенную генерацию.</span>
+          <span data-l="de"><b>Einstellungen während der Generierung gesperrt.</b> Die Sperre gilt für alle Blender-Fenster. Änderungen in einem zweiten Fenster stören einen laufenden Vorgang nicht mehr.</span>
+          <span data-l="es"><b>Bloqueo de ajustes en todas las ventanas.</b> Durante la generación, los ajustes de LOD se bloquean en todas las ventanas de Blender. Una segunda ventana ya no puede alterar el proceso en curso.</span>
+          <span data-l="ja"><b>生成中の設定を全ウィンドウでロック.</b> 別の Blender ウィンドウから進行中の LOD 生成の設定が変わる問題を修正しました。</span>
+          <span data-l="zh"><b>生成时锁定所有窗口的 LOD 设置.</b> 在另一个 Blender 窗口中操作，不会再更改正在运行的生成任务的设置。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Other minor bug fixes.</b></span>
+          <span data-l="ru"><b>Прочие мелкие исправления.</b></span>
+          <span data-l="de"><b>Weitere kleinere Fehlerbehebungen.</b></span>
+          <span data-l="es"><b>Otras correcciones menores.</b></span>
+          <span data-l="ja"><b>その他の軽微な不具合を修正.</b></span>
+          <span data-l="zh"><b>其他小问题修复.</b></span>
+        </li>
+      </ul>
+    </section>
+    <section data-tier="pro">
+      <h3>💎 SimplyFive Pro</h3>
+      <ul class="changes">
+        <li>
+          <span data-l="en"><b>Remesh.</b> The meshoptimizer voxel remesher builds new geometry from the shape of the model, so you can simplify it without relying on the original topology. Choose Smart Seams, xatlas, or Parts for automatic UV unwrapping. Smart Seams builds on Sharp Loops and can refine seam placement using an experimental model trained on hand-unwrapped game assets. With Custom Mesh, you can bring your own geometry and go straight to unwrapping and baking. More remeshing options are planned.</span>
+          <span data-l="ru"><b>Remesh.</b> Воксельный ремешер meshoptimizer строит новую сетку по форме модели, поэтому упрощение не зависит от исходной топологии. Для развёртки доступны Smart Seams, xatlas и Parts. Smart Seams развивает подход Sharp Loops и может уточнять швы с помощью экспериментальной модели, обученной на игровых ассетах с ручной развёрткой. Через Custom Mesh можно сразу перейти к развёртке и запеканию на своей сетке. В планах — поддержка других ремешеров.</span>
+          <span data-l="de"><b>Remesh.</b> Der Voxel-Remesher von meshoptimizer baut die Oberfläche aus der Form des Modells neu auf. Für die UV-Abwicklung stehen Smart Seams, xatlas und Parts bereit. Smart Seams baut auf Sharp Loops auf und kann ein experimentelles Modell nutzen, das mit von Hand abgewickelten Spielmodellen trainiert wurde. Mit Custom Mesh lässt sich ein eigenes Zielmesh direkt abwickeln und backen. Weitere Remesher sind geplant.</span>
+          <span data-l="es"><b>Remesh.</b> El remallador vóxel de meshoptimizer reconstruye la geometría a partir de la forma del modelo. Para desplegar las UV puedes elegir Smart Seams, xatlas o Parts. Smart Seams parte de Sharp Loops y puede afinar las costuras mediante un modelo experimental entrenado con modelos de videojuegos desenvueltos a mano. Con Custom Mesh puedes usar tu propia malla y pasar directamente al desplegado y al horneado. Está previsto añadir otros remalladores.</span>
+          <span data-l="ja"><b>Remesh.</b> meshoptimizer のボクセルリメッシャーがモデルの形状から新しいメッシュを生成します。UV 展開には Smart Seams、xatlas、Parts を選べます。Smart Seams は Sharp Loops を発展させた方式で、手動展開されたゲーム用モデルで学習した実験的なモデルによりシームを調整できます。Custom Mesh に自作メッシュを指定して、展開とベイクから始めることもできます。他のリメッシャーにも対応予定です。</span>
+          <span data-l="zh"><b>Remesh.</b> meshoptimizer 的体素重构器按模型外形重建几何，无需依赖原拓扑。自动 UV 展开可选 Smart Seams、xatlas 或 Parts。Smart Seams 在 Sharp Loops 的基础上发展而来，可用手动展开的游戏模型训练出的实验性模型微调接缝。通过 Custom Mesh 也可以直接对自己的网格展开和烘焙。后续计划加入其他重构方式。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Paint Seams.</b> An experimental tool for drawing and editing UV seams directly on the model. Left mouse draws a seam and closes the loop. Right mouse keeps the seam as drawn. Hold Ctrl to mark it as a sharp edge too. Hold Alt to erase, or Shift if Alt is used for navigation. Ctrl+Z undoes the last stroke and Esc exits. After unwrapping, Island Preview highlights stretching, overlap, and other UV problems so you can see where to adjust the seams.</span>
+          <span data-l="ru"><b>Paint Seams.</b> Экспериментальный инструмент для рисования швов прямо на модели. Левая кнопка мыши замыкает шов в петлю, правая оставляет его как нарисовано. Ctrl дополнительно помечает ребро как жёсткое. Alt стирает швы (Shift, если Alt занят навигацией). Ctrl+Z отменяет последний штрих, Esc завершает работу. После развёртки Island Preview подсветит растяжения, наложения и другие проблемы UV.</span>
+          <span data-l="de"><b>Paint Seams.</b> Experimentelles Zeichnen und Bearbeiten von UV-Nähten am Modell. Die linke Maustaste schließt die Naht zur Schleife, die rechte übernimmt den gezeichneten Verlauf. Ctrl markiert zusätzlich eine harte Kante. Alt löscht, bei belegter Alt-Navigation übernimmt Shift diese Funktion. Ctrl+Z nimmt den letzten Strich zurück, Esc beendet das Werkzeug. Island Preview zeigt Dehnungen, Überlappungen und andere UV-Probleme.</span>
+          <span data-l="es"><b>Paint Seams.</b> Herramienta experimental para dibujar y editar costuras sobre el modelo. El botón izquierdo cierra la costura en bucle y el derecho conserva el trazo. Ctrl marca también una arista dura. Alt borra costuras (Shift si usas Alt para navegar). Ctrl+Z deshace el último trazo y Esc sale. Island Preview señala estiramientos, solapes y otros problemas de UV.</span>
+          <span data-l="ja"><b>Paint Seams.</b> モデル上で直接 UV シームを描いて編集する実験的なツールです。左ボタンはループを閉じ、右ボタンは描いたとおりの線を残します。Ctrl でシャープエッジも付け、Alt（ビュー操作に使う場合は Shift）で消去します。Ctrl+Z で直前のストロークを取り消し、Esc で終了します。展開後は Island Preview で伸びや重なりなどを確認できます。</span>
+          <span data-l="zh"><b>Paint Seams.</b> 用于直接在模型上绘制和编辑 UV 接缝的实验性工具。鼠标左键绘制闭合线，右键保留原笔迹。按住 Ctrl 还可将边标为锐边，Alt 可擦除（若 Alt 用于视图导航，则用 Shift）。Ctrl+Z 撤销上一笔，Esc 退出。展开后通过 Island Preview 查看拉伸、重叠及其他 UV 问题。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Bake Textures.</b> Bake colour, normal, roughness, metallic, ambient occlusion, emission, and height maps. Pack maps into texture channels or bake colour to vertex colours.</span>
+          <span data-l="ru"><b>Bake Textures.</b> Запекание цвета, нормалей, Roughness, Metallic, AO, Emission и Height. Карты можно упаковать по каналам, а цвет — запечь в цвета вершин.</span>
+          <span data-l="de"><b>Bake Textures.</b> Backt Farbe, Normalen, Roughness, Metallic, AO, Emission und Height. Karten können kanalweise gepackt und Farben in Vertex-Farben gebacken werden.</span>
+          <span data-l="es"><b>Bake Textures.</b> Hornea color, normales, rugosidad, metalicidad, oclusión ambiental, emisión y altura. Puedes empaquetar mapas por canales u hornear el color en los vértices.</span>
+          <span data-l="ja"><b>Bake Textures.</b> 色、法線、粗さ、メタリック、AO、放射、高さをベイクできます。複数のマップをチャンネルにまとめるほか、色を頂点カラーにベイクすることもできます。</span>
+          <span data-l="zh"><b>Bake Textures.</b> 可烘焙颜色、法线、粗糙度、金属度、环境光遮蔽、自发光和高度图。支持按通道打包，也可以将颜色烘焙到顶点色。</span>
+          <figure class="ph"><video poster="media/1.5.0-remesh-bake-poster.webp" width="1440" height="810" controls playsinline preload="none" aria-label="Remesh and baking video"><source src="https://github.com/user-attachments/assets/e314aef2-5d7c-4eb0-9702-c6b5399308b5" type="video/mp4"></video><figcaption><a href="https://github.com/user-attachments/assets/e314aef2-5d7c-4eb0-9702-c6b5399308b5"><span data-l="en">Remesh and baking video</span><span data-l="ru">Видео о ремеше и запекании</span><span data-l="de">Video zu Remesh und Baking</span><span data-l="es">Vídeo de remallado y horneado</span><span data-l="ja">リメッシュとベイクの動画</span><span data-l="zh">网格重构与烘焙视频</span></a></figcaption></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Vegetation and Crown Cage.</b> Vegetation tools and presets now have their own tab. Crown Cage builds a mesh that follows the overall shape of the canopy and transfers its normals to the foliage. Lighting follows the volume of the canopy more closely, so individual leaf cards look less flat.</span>
+          <span data-l="ru"><b>Vegetation и Crown Cage.</b> У инструментов для растительности появилась вкладка Vegetation. Crown Cage строит оболочку по общему объёму кроны и переносит её нормали на листву. Освещение лучше передаёт форму всей кроны, а отдельные карточки листьев выглядят объёмнее.</span>
+          <span data-l="de"><b>Vegetation und Crown Cage.</b> Die Vegetationswerkzeuge haben einen eigenen Reiter. Crown Cage baut eine Hülle um die Baumkrone und überträgt ihre Normalen auf das Laub. Das Licht folgt der Form der Krone, sodass einzelne Blattkarten weniger flach wirken.</span>
+          <span data-l="es"><b>Vegetation y Crown Cage.</b> Las herramientas de vegetación tienen su propia pestaña. Crown Cage genera una envolvente con la forma de la copa y transfiere sus normales al follaje. La iluminación sigue el volumen de la copa y las tarjetas de hojas se ven menos planas.</span>
+          <span data-l="ja"><b>Vegetation と Crown Cage.</b> 植生ツールに専用のタブが加わりました。Crown Cage は樹冠を包むメッシュを作り、その法線を葉に転写します。樹冠の丸みに沿って光が当たり、個々の葉のカードが平らに見えにくくなります。</span>
+          <span data-l="zh"><b>Vegetation 和 Crown Cage.</b> 植被工具移入独立的 Vegetation 选项卡。Crown Cage 根据树冠体积生成包络网格，再将法线传递给叶片，让光照更贴合整棵树冠，叶片卡片看起来更有立体感。</span>
+          <p><span data-l="en">By default, clicking Apply switches all LOD levels to the new Preserve + Vegetation Cage normals mode. While this mode is selected for a LOD, it uses vegetation-specific simplification presets: Standard Vegetation, Aggressive Vegetation, and Very Aggressive Vegetation. The cage normals are then transferred to the foliage when you generate the LODs.</span><span data-l="ru">По умолчанию после нажатия Apply все LOD переключаются в режим нормалей Preserve + Vegetation Cage. Для него доступны пресеты Standard Vegetation, Aggressive Vegetation и Very Aggressive Vegetation. Нормали оболочки переносятся на листву при генерации LOD.</span><span data-l="de">Apply stellt standardmäßig alle LODs auf Preserve + Vegetation Cage um. Damit stehen Standard Vegetation, Aggressive Vegetation und Very Aggressive Vegetation zur Verfügung. Die Normalen der Hülle werden beim Generieren auf das Laub übertragen.</span><span data-l="es">Al pulsar Apply, todos los niveles pasan por defecto a Preserve + Vegetation Cage. En este modo están disponibles Standard Vegetation, Aggressive Vegetation y Very Aggressive Vegetation. Las normales se transfieren al follaje al generar los LOD.</span><span data-l="ja">初期設定では Apply を押すと全 LOD の法線が Preserve + Vegetation Cage に切り替わります。このモードでは Standard Vegetation、Aggressive Vegetation、Very Aggressive Vegetation を選べます。LOD の生成時に葉に法線が転写されます。</span><span data-l="zh">默认情况下，点击 Apply 会将所有 LOD 切换到 Preserve + Vegetation Cage 法线模式，此时可选 Standard Vegetation、Aggressive Vegetation 和 Very Aggressive Vegetation。生成 LOD 时才将包络的法线传递给叶片。</span></p>
+          <p><a href="https://github.com/zloy-pingvin/SimplyFive-Light/discussions/1"><span data-l="en">🌿 More about the Vegetation tools and how to use them</span><span data-l="ru">🌿 Подробнее об инструментах для растительности</span><span data-l="de">🌿 Mehr zu den Vegetationswerkzeugen</span><span data-l="es">🌿 Más sobre las herramientas de vegetación</span><span data-l="ja">🌿 植生ツールの詳しい使い方</span><span data-l="zh">🌿 植被工具使用详解</span></a></p>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/90cfa5e8-6c14-4c1e-bc5c-37d0ada0e3b2" width="3620" height="1013" loading="lazy" alt="Crown Cage and tree LODs generated with cage normals"><figcaption><span data-l="en">The Crown Cage used to transfer normals to the foliage is shown on the left. On the right are tree LODs generated with the new Preserve + Vegetation Cage normals mode.</span><span data-l="ru">Слева — Crown Cage для нормалей листвы. Справа — сравнение LOD дерева после упрощения с новым режимом Preserve + Vegetation Cage.</span><span data-l="de">Links der Crown Cage für die Laubnormalen. Rechts die Baum-LODs mit dem neuen Normalenmodus Preserve + Vegetation Cage.</span><span data-l="es">A la izquierda, el Crown Cage para las normales del follaje. A la derecha, los LOD del árbol generados con Preserve + Vegetation Cage.</span><span data-l="ja">左は葉の法線転写に使う Crown Cage、右は新しい Preserve + Vegetation Cage で生成した木の LOD です。</span><span data-l="zh">左边是用于传递叶片法线的 Crown Cage，右边是用新模式 Preserve + Vegetation Cage 生成的树木 LOD。</span></figcaption></figure>
+          <figure class="ph"><video poster="media/1.5.0-crown-cage-poster.webp" width="1280" height="720" controls playsinline preload="none" aria-label="Crown Cage video"><source src="https://github.com/user-attachments/assets/a37ce5bd-8664-407a-aa35-a80f214ee299" type="video/mp4"></video><figcaption><span data-l="en">The tree on the left uses the original foliage normals. On the right, the foliage uses normals transferred from the Crown Cage.</span><span data-l="ru">Слева — дерево с исходными нормалями листвы. Справа — то же дерево с нормалями, перенесёнными на листву с оболочки Crown Cage.</span><span data-l="de">Links ist der Baum mit den ursprünglichen Blattnormalen zu sehen. Rechts wurden die Normalen des Crown Cage auf das Laub desselben Baums übertragen.</span><span data-l="es">A la izquierda se ve el árbol con las normales originales del follaje. A la derecha, el mismo árbol con las normales del Crown Cage transferidas a las hojas.</span><span data-l="ja">左は葉に元の法線を使った木です。右は同じ木の葉に Crown Cage の法線を転写した結果です。</span><span data-l="zh">左侧的树使用叶片原有的法线。右侧是同一棵树，叶片使用从 Crown Cage 包络网格传递的法线。</span><br><a href="https://github.com/user-attachments/assets/a37ce5bd-8664-407a-aa35-a80f214ee299"><span data-l="en">Crown Cage video</span><span data-l="ru">Видео Crown Cage</span><span data-l="de">Crown-Cage-Video</span><span data-l="es">Vídeo de Crown Cage</span><span data-l="ja">Crown Cage の動画</span><span data-l="zh">Crown Cage 视频</span></a></figcaption></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Auto Dilate.</b> Automatically adjusts how much the leaf cards expand to fill gaps in a simplified canopy. It compares the LOD silhouette with the original and accounts for cards that have already grown during simplification. This helps fill gaps without making the canopy noticeably larger.</span>
+          <span data-l="ru"><b>Auto Dilate.</b> Подбирает расширение оставшихся карточек листвы по силуэту исходной кроны. Учитывает, что при упрощении некоторые карточки уже стали шире. Это помогает заполнить просветы без чрезмерного разрастания кроны.</span>
+          <span data-l="de"><b>Auto Dilate.</b> Passt die Ausdehnung der verbliebenen Blattkarten an die ursprüngliche Kronensilhouette an. Bereits beim Vereinfachen verbreiterte Karten werden berücksichtigt, damit sich Lücken schließen, ohne die Krone zu stark zu vergrößern.</span>
+          <span data-l="es"><b>Auto Dilate.</b> Ajusta la expansión de las tarjetas de hojas restantes comparando la silueta con la copa original. Tiene en cuenta las tarjetas que ya se han ensanchado durante la simplificación para cubrir los huecos sin inflar la copa en exceso.</span>
+          <span data-l="ja"><b>Auto Dilate.</b> 元の樹冠と LOD のシルエットを比較し、残った葉のカードを広げる強さを決めます。簡略化ですでに広がったカードも考慮し、樹冠を膨らませすぎずに隙間を補います。</span>
+          <span data-l="zh"><b>Auto Dilate.</b> 对照原始树冠的轮廓自动选择剩余叶片卡片的扩张强度。计算会考虑简化时已经变宽的卡片，在填补空隙的同时避免树冠过度膨胀。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Cut Thin Branches.</b> Traces branches from their tips back to where they meet a thicker branch or the trunk. Branches thinner than the chosen threshold are removed from the LOD, while the trunk stays intact.</span>
+          <span data-l="ru"><b>Cut Thin Branches.</b> Прослеживает ветку от кончика до места соединения с более толстой веткой или стволом. Ветки тоньше заданного порога удаляются из LOD, ствол сохраняется.</span>
+          <span data-l="de"><b>Cut Thin Branches.</b> Verfolgt Äste von der Spitze bis zum Ansatz an einem dickeren Ast oder am Stamm. Äste unter der eingestellten Dicke werden entfernt, der Stamm bleibt erhalten.</span>
+          <span data-l="es"><b>Cut Thin Branches.</b> Sigue cada rama desde la punta hasta su unión con otra más gruesa o con el tronco. Elimina las ramas más finas que el umbral elegido y conserva el tronco.</span>
+          <span data-l="ja"><b>Cut Thin Branches.</b> 枝先から太い枝や幹との接合部までをたどります。指定した太さよりも細い枝を LOD から取り除き、幹は残します。</span>
+          <span data-l="zh"><b>Cut Thin Branches.</b> 从枝梢追踪到它与较粗树枝或树干的连接处，将低于设定粗细阈值的树枝从 LOD 中移除，保留树干。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Bake Impostor.</b> Three options for distant trees. Single View bakes the whole tree onto one card. Cross bakes the tree, including its trunk, onto two upright cards at right angles, each from its own viewpoint. Billboard Cloud uses several cards for the canopy and can keep the trunk as a simplified mesh. How the impostor looks in-game depends on your shader setup. More advanced impostor types are planned for future releases.</span>
+          <span data-l="ru"><b>Bake Impostor.</b> Single View запекает всё дерево на одну карточку. В Cross две вертикальные карточки стоят крест-накрест, каждая показывает дерево вместе со стволом со своего ракурса. Billboard Cloud распределяет крону по нескольким карточкам и может сохранить упрощённый ствол. Вид импостора в движке зависит от шейдера. В планах — более сложные типы импосторов.</span>
+          <span data-l="de"><b>Bake Impostor.</b> Single View bildet den ganzen Baum auf einer Karte ab. Cross nutzt zwei senkrechte, rechtwinklig gekreuzte Karten mit je einer Ansicht samt Stamm. Billboard Cloud verteilt die Krone auf mehrere Karten und kann einen vereinfachten Stamm behalten. Das Aussehen in der Engine hängt vom Shader ab. Weitere Impostor-Typen sind geplant.</span>
+          <span data-l="es"><b>Bake Impostor.</b> Single View hornea el árbol completo en una tarjeta. Cross usa dos tarjetas verticales en ángulo recto, cada una con su vista del árbol y del tronco. Billboard Cloud reparte la copa entre varias tarjetas y permite conservar un tronco simplificado. El resultado en el motor depende del shader. Está previsto añadir más tipos de impostor.</span>
+          <span data-l="ja"><b>Bake Impostor.</b> Single View は木全体を 1 枚のカードにベイクします。Cross は直交する垂直な 2 枚のカードに、幹を含む木全体をそれぞれの方向からベイクします。Billboard Cloud は樹冠を複数のカードに分け、簡略化した幹も残せます。エンジン内での見え方はシェーダーによって変わります。今後はさらに別のタイプも追加予定です。</span>
+          <span data-l="zh"><b>Bake Impostor.</b> Single View 将整棵树烘焙到一张卡片。Cross 使用两张垂直相交的直立卡片，分别从各自视角展示包括树干在内的整棵树。Billboard Cloud 将树冠分布到多张卡片上，也可保留简化的树干。引擎中的效果取决于着色器设置。后续计划加入更多类型。</span>
+        </li>
+        <li>
+          <span data-l="en"><b>Shadow Proxy.</b> Create a separate low-poly mesh to cast the tree’s shadow. The tool compares shadows from 25 sun directions, using the alpha of the foliage textures to decide which cards and branches to keep. A branch under the canopy can be dropped if the leaves already cover its shadow. You can set how much of the leaf and branch shadows to keep separately.</span>
+          <span data-l="ru"><b>Shadow Proxy.</b> Создаёт отдельный низкополигональный меш для теней. Тени сравниваются с 25 направлений солнца с учётом прозрачности листвы. Например, ветку можно убрать, если её тень уже перекрыта кроной. Долю сохраняемого покрытия тени можно задать отдельно для листьев и веток.</span>
+          <span data-l="de"><b>Shadow Proxy.</b> Erzeugt ein separates, polygonarmes Schattenmesh. Schatten aus 25 Sonnenrichtungen und die Transparenz des Laubs bestimmen, welche Karten und Äste erhalten bleiben. Äste im Schatten der Krone können entfallen. Die Schattenabdeckung von Laub und Ästen lässt sich getrennt einstellen.</span>
+          <span data-l="es"><b>Shadow Proxy.</b> Crea una malla ligera para proyectar sombras. Compara las sombras desde 25 direcciones solares teniendo en cuenta la transparencia del follaje. Puede omitir ramas cuya sombra ya queda cubierta por la copa. La cobertura de sombra que se conserva se ajusta por separado para hojas y ramas.</span>
+          <span data-l="ja"><b>Shadow Proxy.</b> 影を落とすための軽量メッシュを作ります。葉の透過を考慮し、太陽の方向を 25 通り変えて影を比較します。例えば樹冠の影に隠れる枝を省けます。葉と枝について、影の面積をどれだけ残すか個別に調整できます。</span>
+          <span data-l="zh"><b>Shadow Proxy.</b> 为投影单独生成低多边形网格。根据叶片透明度比较 25 个日照方向下的阴影，判断要保留的叶片和树枝。例如，若树枝的影子已被树冠覆盖，就可省略该枝。叶片和树枝的阴影覆盖保留比例可以分别设置。</span>
+          <p><a href="https://www.cryengine.com/docs/static/engines/cryengine-3/categories/1114113/pages/21268752"><span data-l="en">Shadow proxy example in the CRYENGINE documentation</span><span data-l="ru">Пример Shadow Proxy в документации CRYENGINE</span><span data-l="de">Shadow-Proxy-Beispiel in der CRYENGINE-Dokumentation</span><span data-l="es">Ejemplo de Shadow Proxy en la documentación de CRYENGINE</span><span data-l="ja">CRYENGINE ドキュメントの Shadow Proxy の例</span><span data-l="zh">CRYENGINE 文档中的 Shadow Proxy 示例</span></a></p>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/1d301169-491f-4384-bd31-fd851834b4d1" width="1920" height="740" loading="lazy" alt="Tree impostor types and shadow proxy comparison"></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Fix Sliver Triangles.</b> Flips the shared edge between two triangles when it can turn a needle-thin triangle into a wider pair. Vertices stay in place, and seams and sharp edges are preserved. Useful on scans.</span>
+          <span data-l="ru"><b>Fix Sliver Triangles.</b> Меняет общее ребро двух треугольников, если так можно исправить узкий вытянутый треугольник. Вершины остаются на месте, швы и жёсткие рёбра сохраняются. Особенно полезно на сканах.</span>
+          <span data-l="de"><b>Fix Sliver Triangles.</b> Dreht die gemeinsame Kante zweier Dreiecke, wenn sich ein nadeldünnes Dreieck dadurch verbreitern lässt. Vertex-Positionen, Nähte und harte Kanten bleiben erhalten. Besonders hilfreich bei Scans.</span>
+          <span data-l="es"><b>Fix Sliver Triangles.</b> Gira la arista compartida por dos triángulos si así se ensancha un triángulo demasiado fino. Conserva la posición de los vértices, las costuras y las aristas duras. Es útil en escaneos.</span>
+          <span data-l="ja"><b>Fix Sliver Triangles.</b> 細長すぎる三角形を広げられる場合に、隣の三角形との共有辺を反転します。頂点の位置、シーム、シャープエッジは維持されます。スキャンモデルに便利です。</span>
+          <span data-l="zh"><b>Fix Sliver Triangles.</b> 若能让针状细长三角面变宽，就翻转它与相邻三角面的共享边。顶点位置、接缝和锐边均保留，适合扫描模型。</span>
+          <figure class="ph"><img src="https://github.com/user-attachments/assets/868f6877-09b6-483d-9115-21c34483cda6" width="1038" height="567" loading="lazy" alt="Wireframe comparison before and after Fix Sliver Triangles"></figure>
+        </li>
+        <li>
+          <span data-l="en"><b>Python API.</b> Generate LODs from scripts and integrate them into your pipeline. The release includes examples for a single mesh, a multi-part assembly, a rigged character, result checks, and automatic corrections. Enable <code>follow_hints=True</code> to let the add-on act on diagnostics and retry generation. For example, it can skip a UV map that hasn’t been unwrapped that’s blocking simplification. The report shows what changed and what still needs manual review. The same option is available in Batch Queue as Auto Resolve Issues.</span>
+          <span data-l="ru"><b>Python API.</b> Генерацию можно запускать из скриптов. В комплекте есть примеры для одного меша, сборки из нескольких частей, персонажа с ригом, проверки результатов и автоматических исправлений. С <code>follow_hints=True</code> генерация может повториться с учётом диагностики — например, с пропуском неразвёрнутой UV-карты, которая мешает упрощению. Отчёт показывает, что исправлено и что ещё нужно проверить. В пакетной очереди это Auto Resolve Issues.</span>
+          <span data-l="de"><b>Python API.</b> LODs lassen sich per Skript generieren. Beispiele zeigen einzelne Meshes, Baugruppen, geriggte Figuren, Ergebnisprüfung und automatische Korrektur. Mit <code>follow_hints=True</code> kann ein neuer Versuch Diagnosehinweise anwenden, etwa eine nicht abgewickelte UV-Karte überspringen, die die Vereinfachung blockiert. Der Bericht nennt Korrekturen und offenen Prüfbedarf. In der Batch Queue heißt die Option Auto Resolve Issues.</span>
+          <span data-l="es"><b>Python API.</b> Genera LOD desde scripts. Se incluyen ejemplos para una malla, conjuntos de piezas, personajes con rig, revisión de resultados y correcciones automáticas. Con <code>follow_hints=True</code> se pueden aplicar indicaciones del diagnóstico y reintentar, por ejemplo omitiendo un mapa UV sin desenvolver que impide simplificar. El informe indica qué se corrigió y qué queda por revisar. La opción de Batch Queue se llama Auto Resolve Issues.</span>
+          <span data-l="ja"><b>Python API.</b> スクリプトから LOD を生成できます。単体メッシュ、複数パーツ、リグ付きキャラクター、結果の確認、自動修正のサンプルを同梱しています。<code>follow_hints=True</code> で診断結果に応じて再試行し、簡略化を妨げる未展開の UV マップをスキップするなどの修正ができます。修正内容と要確認箇所はレポートに表示されます。Batch Queue では Auto Resolve Issues が同じ機能です。</span>
+          <span data-l="zh"><b>Python API.</b> 可在脚本中生成 LOD。附带单个网格、多部件装配体、带骨骼角色、结果检查和自动修正示例。启用 <code>follow_hints=True</code> 后可按诊断提示调整并重试，例如跳过阻碍简化的未展开 UV 贴图。报告会列出修正内容及仍需检查的问题。批处理队列中的对应选项是 Auto Resolve Issues。</span>
+        </li>
+      </ul>
+    </section>
+    <section data-tier="light">
+      <h3><span data-l="en">🆕 Added in Light</span><span data-l="ru">🆕 Добавлено в Light</span><span data-l="de">🆕 Neu in Light</span><span data-l="es">🆕 Novedades de Light</span><span data-l="ja">🆕 Light の追加機能</span><span data-l="zh">🆕 Light 新增</span></h3>
+      <ul class="changes">
+        <li>
+          <span data-l="en"><b>Normal settings on any preset.</b> Keep the source normals or rebuild them per LOD with Recalculate + Smooth or Recalculate + Sharp Loops. The choice is independent of the simplification preset. You can adjust the angle and smoothing, and Flatten Panels in Sharp Loops helps keep flat surfaces looking flat.</span>
+          <span data-l="ru"><b>Выбор нормалей в любом пресете.</b> Для каждого LOD можно сохранить нормали исходника или пересчитать их в режиме Recalculate + Smooth либо Recalculate + Sharp Loops. Угол и сила сглаживания настраиваются отдельно. В Sharp Loops опция Flatten Panels помогает сохранить плоский шейдинг панелей.</span>
+          <span data-l="de"><b>Normalen für jedes Preset.</b> Pro Stufe können die ursprünglichen Normalen erhalten oder mit Recalculate + Smooth bzw. Recalculate + Sharp Loops neu berechnet werden. Winkel und Glättung sind einstellbar. Flatten Panels in Sharp Loops hält ebene Flächen auch in der Schattierung flach.</span>
+          <span data-l="es"><b>Normales en todos los presets.</b> Cada LOD puede conservar las normales originales o recalcularlas con Recalculate + Smooth o Recalculate + Sharp Loops. Se pueden ajustar el ángulo y el suavizado. Flatten Panels en Sharp Loops mantiene planos los paneles al sombrearlos.</span>
+          <span data-l="ja"><b>どのプリセットでも法線を選択可能.</b> 各 LOD で元の法線を保持するか、Recalculate + Smooth または Recalculate + Sharp Loops で再計算できます。角度とスムージングを調整でき、Sharp Loops の Flatten Panels は平らなパネルの陰影を整えます。</span>
+          <span data-l="zh"><b>所有预设均可选择法线.</b> 每个 LOD 可保留源法线，或使用 Recalculate + Smooth、Recalculate + Sharp Loops 重新计算。可调整角度和光滑强度。Sharp Loops 中的 Flatten Panels 有助于保持平板表面的平整明暗效果。</span>
+        </li>
+        <li>
+          <span data-l="en"><b><code>lodgen_core</code> source code.</b> The library speeds up operations such as vertex welding and normal processing. If it can’t load, Light falls back to Python and NumPy for those operations.</span>
+          <span data-l="ru"><b>Исходники <code>lodgen_core</code>.</b> Библиотека ускоряет расчёты, в том числе сварку вершин и обработку нормалей. Если она не загрузилась, Light выполнит эти операции через Python и NumPy.</span>
+          <span data-l="de"><b>Quellcode von <code>lodgen_core</code>.</b> Die Bibliothek beschleunigt unter anderem das Verschweißen von Vertices und die Verarbeitung von Normalen. Kann sie nicht geladen werden, verwendet Light für diese Schritte Python und NumPy.</span>
+          <span data-l="es"><b>Código fuente de <code>lodgen_core</code>.</b> La biblioteca acelera operaciones como la soldadura de vértices y el cálculo de normales. Si no se puede cargar, Light las realiza con Python y NumPy.</span>
+          <span data-l="ja"><b><code>lodgen_core</code> のソースコード.</b> 頂点の結合や法線処理などを高速化するライブラリです。読み込めない場合、Light はこれらの処理を Python と NumPy で実行します。</span>
+          <span data-l="zh"><b><code>lodgen_core</code> 源代码.</b> 该库用于加速顶点合并和法线处理等操作。如果无法加载，Light 会使用 Python 和 NumPy 执行这些运算。</span>
+        </li>
+      </ul>
+    </section>
+  </article>
+<article class="rel">
     <h2 id="v1-4-4">
       <span class="ver">v1.4.4</span>
       <span class="date">2026-10-02</span>
-      <span class="cur"><span data-l="en">current</span><span data-l="ru">актуальная</span><span data-l="de">aktuell</span><span data-l="es">actual</span><span data-l="ja">最新</span><span data-l="zh">当前</span></span>
+
     </h2>
     <div style="margin:.2em 0 .9em;padding:.55em .85em;border-left:3px solid var(--accent);background:var(--surface);border-radius:8px;font-size:.92rem;color:var(--text-dim);"><div data-l="en"><b>What matters in this update</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>Move to the stable version of <b>meshoptimizer 1.3</b>, with updated Permissive behavior. In Pro the voxel remesher is updated too.</li><li>A new experimental option for working with foliage in Pro. The plan is to develop it further and turn it into a mode of its own.</li><li>Silhouette checks and fixes based on feedback from artists using the add-on.</li><li>Bug fixes and improvements to the interface and localization.</li></ul></div><div data-l="ru"><b>Главное в обновлении</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>Переход на стабильную версию <b>meshoptimizer 1.3</b> с изменённым поведением Permissive. В Pro также обновлён voxel remesher.</li><li>Новая экспериментальная опция для работы с растительностью в Pro. В дальнейшем её планируется доработать и выделить в отдельный режим.</li><li>Проверка сохранения силуэта и исправления по отзывам художников, работающих с аддоном.</li><li>Исправления ошибок, интерфейса и локализации.</li></ul></div><div data-l="de"><b>Das Wichtigste in diesem Update</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>Umstieg auf die stabile Version <b>meshoptimizer 1.3</b> mit geändertem Verhalten von Permissive. In Pro ist außerdem der Voxel-Remesher aktualisiert.</li><li>Eine neue experimentelle Option für die Arbeit mit Vegetation in Pro. Geplant ist, sie weiterzuentwickeln und zu einem eigenen Modus zu machen.</li><li>Eine Prüfung, ob die Silhouette erhalten bleibt, und Korrekturen nach dem Feedback von Artists, die mit dem Add-on arbeiten.</li><li>Fehlerbehebungen sowie Korrekturen an Oberfläche und Lokalisierung.</li></ul></div><div data-l="es"><b>Lo principal de esta actualización</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>Paso a la versión estable de <b>meshoptimizer 1.3</b>, con un comportamiento distinto de Permissive. En Pro también se ha actualizado el voxel remesher.</li><li>Una nueva opción experimental para trabajar con vegetación en Pro. Está previsto seguir mejorándola y convertirla en un modo propio.</li><li>Una comprobación de que se conserva la silueta y correcciones basadas en los comentarios de artistas que trabajan con el add-on.</li><li>Correcciones de errores, de la interfaz y de la localización.</li></ul></div><div data-l="ja"><b>今回のアップデートの要点</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>安定版 <b>meshoptimizer 1.3</b> へ移行し、Permissive の挙動が変わりました。Pro ではボクセルリメッシャーも更新されています。</li><li>Pro に植生を扱うための新しい実験的オプションが加わりました。今後さらに改良し、専用のモードとして独立させる予定です。</li><li>シルエットが保たれているかのチェックと、アドオンを使っているアーティストからのフィードバックに基づく修正。</li><li>不具合の修正、インターフェースとローカライズの修正。</li></ul></div><div data-l="zh"><b>本次更新要点</b><ul style="margin:.35em 0 .35em 1.2em;padding:0;"><li>迁移到稳定版 <b>meshoptimizer 1.3</b>，Permissive 的行为有所改变。Pro 中的体素重网格器也已更新。</li><li>Pro 新增一个处理植被的实验性选项。今后计划继续完善它，并把它独立成单独的模式。</li><li>轮廓保持检查，以及根据使用本插件的美术师反馈所做的修复。</li><li>错误修复，以及界面和本地化方面的修正。</li></ul></div></div>
     <ul class="changes">
@@ -445,6 +704,127 @@
     document.documentElement.classList.remove('image-viewer-open'); fullImage.removeAttribute('src');
     if(trigger && trigger.isConnected)trigger.focus({preventScroll:true});
   });
+})();
+</script>
+<script>
+/* Side-gutter LOD mesh (same quadtree as the landing hero). It moves only with the cursor over the gutters,
+   so a page being read with a still mouse draws no frames at all. */
+(function () {
+  var cv = document.querySelector('canvas.side-mesh');
+  if (!cv) return;
+  var reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var wide = matchMedia('(min-width: 1280px)');
+  var ctx = cv.getContext('2d');
+  var CELL = +cv.dataset.cell || 24, R = +cv.dataset.radius || 300, MAXL = +cv.dataset.levels || 3;
+  var COLUMN = 470;  // half the text column plus margin: the cursor there counts as "away"
+  function smooth(t) { return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); }
+  function hash(i, j) {
+    var h = Math.imul(i, 374761393) + Math.imul(j, 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+  function noise(x, y) {
+    var i = Math.floor(x), j = Math.floor(y), u = smooth(x - i), v = smooth(y - j);
+    var a = hash(i, j), b = hash(i + 1, j), c = hash(i, j + 1), d = hash(i + 1, j + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  var WARM = 4, ALPHA = 6, STYLES = [];
+  for (var wb = 0; wb < WARM; wb++) for (var ab = 0; ab < ALPHA; ab++) {
+    var w0 = wb / (WARM - 1), a0 = (ab + 1) / ALPHA;
+    STYLES.push('rgba(' + Math.round(255 - 202 * w0) + ',' + Math.round(255 - 57 * w0) + ',255,' + ((0.05 + 0.46 * w0) * a0).toFixed(3) + ')');
+  }
+
+  var W, H, dpr, ox, oy, nx, ny, split = [], cols = [], flip = [], paths, dots;
+  var ptr = { x: -1e4, y: -1e4, on: false }, cur = { x: -1e4, y: -1e4 }, raf = 0, last = 0;
+
+  function build() {
+    W = window.innerWidth; H = window.innerHeight; dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    var top = CELL << MAXL;
+    nx = Math.ceil(W / top) + 1; ny = Math.ceil(H / top) + 1;
+    ox = (W - nx * top) / 2; oy = (H - ny * top) / 2;
+    var seedX = Math.random() * 1000, seedY = Math.random() * 1000;
+    for (var k = 0; k <= MAXL; k++) {
+      var c = cols[k] = nx << (MAXL - k), r = ny << (MAXL - k), m = 1 << k;
+      if (k > 0) split[k] = new Float32Array(c * r).fill(1);
+      flip[k] = new Uint8Array(c * r);
+      for (var q = 0; q < c * r; q++) {
+        var cx = (q % c + 0.5) * m, cy = (Math.floor(q / c) + 0.5) * m;
+        flip[k][q] = 0.65 * noise(cx / 7 + seedX, cy / 7 + seedY) + 0.35 * noise(cx / 3 + seedY, cy / 3 + seedX) > 0.6 ? 1 : 0;
+      }
+    }
+    kick();
+  }
+
+  function warmAt(x, y) { var dx = x - cur.x, dy = y - cur.y; return smooth(1 - Math.sqrt(dx * dx + dy * dy) / R); }
+  function line(x1, y1, x2, y2, a) {
+    if (a < 0.02) return;
+    var w = warmAt((x1 + x2) / 2, (y1 + y2) / 2);
+    var p = paths[Math.min(WARM - 1, Math.round(w * (WARM - 1))) * ALPHA + Math.min(ALPHA - 1, Math.ceil(a * ALPHA) - 1)];
+    p.moveTo(x1, y1); p.lineTo(x2, y2);
+  }
+  function node(k, i, j, a) {
+    var s = CELL << k, x = ox + i * s, y = oy + j * s;
+    var sp = k > 0 ? split[k][j * cols[k] + i] : 0, m = a * (1 - sp);
+    if (m > 0.02) {
+      if (flip[k][j * cols[k] + i]) line(x + s, y, x, y + s, m); else line(x, y, x + s, y + s, m);
+      if (k > 0 && m > 0.5 && warmAt(x + s / 2, y + s / 2) > 0.2) dots.push(x, y, x + s, y, x, y + s, x + s, y + s);
+    }
+    if (sp > 0.02) {
+      var h = s / 2, c = a * sp;
+      line(x, y + h, x + s, y + h, c); line(x + h, y, x + h, y + s, c);
+      node(k - 1, 2 * i, 2 * j, c); node(k - 1, 2 * i + 1, 2 * j, c);
+      node(k - 1, 2 * i, 2 * j + 1, c); node(k - 1, 2 * i + 1, 2 * j + 1, c);
+    }
+  }
+
+  function step(now) {
+    raf = 0;
+    var dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
+    // Away = far outside, so every block relaxes back to the full-detail grid and the loop stops.
+    var target = ptr.on ? ptr : { x: -1e4, y: -1e4 };
+    var follow = reduce ? 1 : 1 - Math.exp(-dt * 8);
+    if (cur.x < -1e3 && ptr.on) { cur.x = target.x; cur.y = target.y; }
+    cur.x += (target.x - cur.x) * follow; cur.y += (target.y - cur.y) * follow;
+    var ease = reduce ? 1 : 1 - Math.exp(-dt * 10), moving = false;
+    for (var k = 1; k <= MAXL; k++) {
+      var s = CELL << k, arr = split[k], c = cols[k];
+      for (var q = 0; q < arr.length; q++) {
+        var want = warmAt(ox + (q % c + 0.5) * s, oy + (Math.floor(q / c) + 0.5) * s) * (MAXL + 0.999) >= k ? 0 : 1;
+        var v = arr[q] + (want - arr[q]) * ease;
+        if (Math.abs(want - v) < 0.003) v = want; else moving = true;
+        arr[q] = v;
+      }
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    paths = STYLES.map(function () { return new Path2D(); });
+    dots = [];
+    var top = CELL << MAXL;
+    for (var gj = 0; gj <= ny; gj++) for (var gi = 0; gi <= nx; gi++) {
+      var gx = ox + gi * top, gy = oy + gj * top;
+      if (gi < nx) line(gx, gy, gx + top, gy, 1);
+      if (gj < ny) line(gx, gy, gx, gy + top, 1);
+    }
+    for (var j = 0; j < ny; j++) for (var i = 0; i < nx; i++) node(MAXL, i, j, 1);
+    ctx.lineWidth = 1;
+    for (var b = 0; b < paths.length; b++) { ctx.strokeStyle = STYLES[b]; ctx.stroke(paths[b]); }
+    ctx.fillStyle = 'rgba(53,198,255,0.9)';
+    for (var d = 0; d < dots.length; d += 2) ctx.fillRect(dots[d] - 1.5, dots[d + 1] - 1.5, 3, 3);
+    if (moving || Math.abs(target.x - cur.x) + Math.abs(target.y - cur.y) > 0.5) kick();
+  }
+  function kick() { if (!raf && wide.matches) raf = requestAnimationFrame(step); }
+
+  window.addEventListener('pointermove', function (e) {
+    if (e.pointerType !== 'mouse') return;
+    var on = Math.abs(e.clientX - W / 2) > COLUMN;
+    if (!on && !ptr.on) return;
+    ptr.x = e.clientX; ptr.y = e.clientY; ptr.on = on; kick();
+  }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', function () { ptr.on = false; kick(); });
+  window.addEventListener('resize', build);
+  if (wide.addEventListener) wide.addEventListener('change', build);
+  build();
 })();
 </script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "3c9a3da54c8e44318c74be01290b1f26"}'></script><!-- End Cloudflare Web Analytics -->

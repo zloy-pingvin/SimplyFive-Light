@@ -1,0 +1,222 @@
+SimplyFive Light - provenance of the shared native libraries
+===================================================================
+
+lodgen_meshopt.dll, lodgen_meshopt.so and lodgen_meshopt.dylib are
+meshoptimizer compiled as a plain shared library. No source file is changed
+or added. The add-on calls the library through ctypes (native_build.py).
+
+Source
+------
+Repository: https://github.com/zeux/meshoptimizer
+Tag:        v1.3
+Commit:     9e1f07b159d3cb777f1c67ed31fc11fd117986f4
+License:    MIT, full text in THIRD-PARTY-NOTICES.txt
+
+Build commands
+--------------
+Updated build recipe (build-native.yml): compile library .cpp files in src/,
+excluding the optional Python module.cpp. Linux uses manylinux_2_28;
+macOS targets 11.2 explicitly. The packaged files below are the verified
+CI artifacts of this corrected recipe.
+
+Linux x64:
+
+  g++ -O2 -DNDEBUG -fPIC -std=c++11 -shared -static-libstdc++ -static-libgcc \
+    <library .cpp files> -o lodgen_meshopt.so
+
+macOS, universal (arm64 + x86_64):
+
+  clang++ -O2 -DNDEBUG -fPIC -std=c++11 -shared -arch arm64 -arch x86_64 \
+    -mmacosx-version-min=11.2 <library .cpp files> -o lodgen_meshopt.dylib
+
+Windows x64, from an MSVC developer prompt:
+
+  cl /nologo /O2 /W3 /GL /DNDEBUG /MD /EHsc /LD src\*.cpp ^
+    /Fe:lodgen_meshopt.dll /link /LTCG ^
+    /EXPORT:meshopt_simplify ^
+    /EXPORT:meshopt_simplifyWithAttributes ^
+    /EXPORT:meshopt_simplifyWithUpdate ^
+    /EXPORT:meshopt_simplifyPrune ^
+    /EXPORT:meshopt_simplifySloppy ^
+    /EXPORT:meshopt_generateNormals ^
+    /EXPORT:meshopt_remesh ^
+    /EXPORT:meshopt_generatePositionRemap ^
+    /EXPORT:meshopt_generateVertexRemap ^
+    /EXPORT:meshopt_optimizeVertexCache ^
+    /EXPORT:meshopt_optimizeOverdraw ^
+    /EXPORT:meshopt_optimizeVertexFetchRemap
+
+Light loads these prebuilt libraries; it does not download or compile source.
+The binaries are shared with Pro. Light uses the simplification, normal,
+vertex-remap and GPU-order exports; remesh is not exposed by Light.
+
+SHA-256 of the files in this package
+------------------------------------
+793b2773538f60c061e4ae7d97b3d59a99a72d0563ed696da2c32b6b19829b51  lodgen_meshopt.dll
+9d6bea80d5302c929d83b74210fbdbfc04081958a33021e3fd347c9f74345929  lodgen_meshopt.so
+8a80a94e95c82111646eb0743f870bef85ec2ebeffe8561ca052b75779e9dbdb  lodgen_meshopt.dylib
+
+A rebuild produces the same code but not necessarily the same bytes: compiler
+version and embedded timestamps differ between machines.
+
+Meshoptimizer CI build, downloaded 2026-11-22:
+https://github.com/zloy-pingvin/SimplyFive/actions/runs/44962536581
+Workflow commit: 67d3ea99f13eb87ff7652aa04521fa6d2b6fbd70
+Upstream source commit: 9e1f07b159d3cb777f1c67ed31fc11fd117986f4 (v1.3).
+All jobs passed. Artifacts include both commits and verified SHA-256.
+
+- All 12 required exports verified on Windows/Linux and in each Mac slice;
+  the pinned header matches all 12 declarations and 13 flag values.
+- Linux x64: manylinux_2_28 build, maximum GLIBC 2.27; no external
+  libstdc++/libgcc_s dependency. Blender 4.2 runtime checks PASS.
+- Windows x64: /MD runtime policy unchanged. Blender 4.2/4.5/5.0/5.3
+  runtime checks PASS.
+- macOS: universal x86_64 + arm64, minimum 11.2 verified in BOTH actual
+  downloaded slices and in CI. Replaces the former dylib marked 26.0.
+  Blender 4.2.0 runtime checks PASS on native Intel and Apple Silicon:
+  https://github.com/zloy-pingvin/SimplyFive/actions/runs/44963437616
+  Tested bundled libraries from eba4dfb4a4d5517c490c64147af8adc6f3c4caa6;
+  both recorded library hashes match this package. All six groups passed,
+  including all 12 meshoptimizer exports and all 12 core precision probes.
+
+Each tested Windows/Linux Blender passed all 12 core precision probes,
+bad-input guards, all 12 meshoptimizer entry points on the real searchlight
+fixture, and full Remesh/UV. On Windows/Linux 4.2, hashes/counts for all
+12 meshoptimizer calls and Remesh/UV match the previous binaries exactly.
+The new test also checks the actual loaded library path and rejects
+out-of-range/invalid counts and NaN output (4 injected failures).
+
+All three meshoptimizer files are now installed locally with the hashes
+above; previous files are backed up under the build evidence directory.
+Core files are unchanged from their already validated build below.
+Evidence: sandbox/core-build/meshopt-44962536581/ (build.json, validation.json,
+macos-binary-check.json, platform logs/reports, previous-libraries/).
+The old target audit remains under sandbox/core-build/meshopt-audit/.
+
+
+lodgen_core - our own native code (was lodgen_xatlas_smart_seams)
+==================================================================
+
+lodgen_core.dll / .so / .dylib are xatlas plus four files of
+ours in native/lodgen_core/ of the repository:
+lodgen_xatlas.cpp (a flat C function over plain arrays), smart_seams.cpp
+(Smart Seams' disk cuts, a port of smart_seams.py's Python, which stays as
+the fallback), bff_solve.cpp (bff.py's linear solves, a direct LDL^T on
+Eigen's headers; bff.py's conjugate gradients stay as the fallback) and
+remesh_tools.cpp (Smart Seams' visibility rays and face regions, uv_cuts'
+overlap raster, band angles, union-find, shortest paths and the turning
+path of Straighten Hard Edges, BFF's strip ends, Merge by Distance's
+grouping and close pairs, Bake's casts at the source, Fill Holes' open edges, the normals relax,
+the Sharp Loops / Smart Seams bridge search; the Python stays as the
+fallback). All are
+called through ctypes from core_native.py; native/lodgen_core/lodgen_core.h
+declares every exported function and each file includes it. No xatlas or
+Eigen file is changed.
+
+Source
+------
+Repository: https://github.com/jpcy/xatlas
+Commit:     f700c7790aaa030e794b52ba7791a05c085faf0c
+License:    MIT, full text in THIRD-PARTY-NOTICES.txt
+
+Eigen (headers only, compiled into the library):
+Archive:    https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+SHA-256:    8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72
+License:    MPL 2.0; the sparse Cholesky and AMD ordering used here under
+            LGPL 2.1 - see THIRD-PARTY-NOTICES.txt. Source as published there.
+
+Build commands
+--------------
+.github/workflows/build-core.yml, run from the repository root with xatlas
+checked out in xatlas/. Single-threaded (XA_MULTITHREADED=0) and with the C++
+runtime inside the library, so nothing clashes with the runtime Blender
+loads (xatlas-python wheels crashed Blender 4.5 / 5.0). No fused
+multiply-add (-ffp-contract=off, /fp:precise): the cuts must round as the
+Python does. Eigen: unpack the archive above into eigen-3.4.0/ beside xatlas/.
+
+Linux x64, inside the quay.io/pypa/manylinux_2_28_x86_64 container (glibc
+2.28, Blender 4.2's floor - CI fails a build asking for a newer glibc):
+
+  g++ -O2 -DNDEBUG -DXA_MULTITHREADED=0 -ffp-contract=off -fPIC -std=c++14 \
+    -shared -fvisibility=hidden -static-libstdc++ -static-libgcc \
+    -Ixatlas/source/xatlas -Ieigen-3.4.0 xatlas/source/xatlas/xatlas.cpp \
+    native/lodgen_core/lodgen_xatlas.cpp \
+    native/lodgen_core/smart_seams.cpp \
+    native/lodgen_core/bff_solve.cpp \
+    native/lodgen_core/remesh_tools.cpp \
+    -o lodgen_core.so
+
+macOS, universal (arm64 + x86_64), macOS 11.2 and later (Blender 4.2's):
+
+  clang++ -O2 -DNDEBUG -DXA_MULTITHREADED=0 -ffp-contract=off -fPIC -std=c++14 \
+    -shared -fvisibility=hidden -arch arm64 -arch x86_64 -mmacosx-version-min=11.2 \
+    -Ixatlas/source/xatlas -Ieigen-3.4.0 xatlas/source/xatlas/xatlas.cpp \
+    native/lodgen_core/lodgen_xatlas.cpp \
+    native/lodgen_core/smart_seams.cpp \
+    native/lodgen_core/bff_solve.cpp \
+    native/lodgen_core/remesh_tools.cpp \
+    -o lodgen_core.dylib
+
+Windows x64, from an MSVC developer prompt:
+
+  cl /nologo /O2 /W3 /GL /fp:precise /DNDEBUG /DXA_MULTITHREADED=0 /MT /EHsc /LD ^
+    /Ixatlas\source\xatlas /Ieigen-3.4.0 xatlas\source\xatlas\xatlas.cpp ^
+    native\lodgen_core\lodgen_xatlas.cpp ^
+    native\lodgen_core\smart_seams.cpp ^
+    native\lodgen_core\bff_solve.cpp ^
+    native\lodgen_core\remesh_tools.cpp ^
+    /Fe:lodgen_core.dll /link /LTCG
+
+Light binds the shared library ABI plus face regions, union pairs, close
+pairs, weld, open edges, normal relaxation, stable order, bridge context/
+search and mu_turn. Pro uses additional exports from this same binary.
+
+SHA-256
+-------
+8b7dce6c6175283423644bb43207e78283f418d10b26d00fe20d8cfc4a0ee622  lodgen_core.dll
+11dab84e44fb80e1a4b92f4630957a5f2ec71ea66ee4d42d0050bc5eeaa09a9d  lodgen_core.so
+edb8bb032369c8917040897fbdf9732fbd6c3cb403585bffcbeb7034ccde8096  lodgen_core.dylib
+
+All three core libraries come from the same GitHub Actions build, downloaded 2026-11-22:
+https://github.com/zloy-pingvin/SimplyFive/actions/runs/44961681397
+Source commit: 2d64165493ec3c2b9691caa27abe2d66f0ac2b55
+xatlas: f700c7790aaa030e794b52ba7791a05c085faf0c; Eigen 3.4.0 as above.
+
+37 exports; xatlas ABI 3, seams ABI 1, BFF ABI 1, tools ABI 2 unchanged.
+Includes scalar float asinf for corner angles, endpoint float acos for
+mu_turn and calibrated band dot-product order. Intel Accelerate selects
+mode 2 ((x+z)+y); tested Linux, Windows and Apple Silicon select mode 0.
+All production comparisons remain exact; the original band reference is
+unchanged. Probe failure still disables that fast path; reload recalibrates.
+
+Linux x64: manylinux_2_28, highest required GLIBC symbol 2.25,
+no external libstdc++/libgcc_s. macOS: universal x86_64 + arm64, minimum
+11.2 verified in both slices. Windows: all exports and no external
+MSVCP/VCRUNTIME dependency verified. These are CI artifacts, not WSL builds.
+
+Verified these exact artifacts in Linux Blender 4.2.0 and Windows
+4.2.0 / 4.5.11 / 5.0.1 / 5.3.0: all 12 probes, injected native corruption,
+fallback/reload guards, invalid inputs and real searchlight Remesh/UV PASS.
+Linux and Windows 4.2 also pass 32000 turn triples, 36 seeded/scaled grids
+and the real searchlight exact comparisons.
+
+macOS Blender 4.2.0 on native Intel and Apple Silicon:
+https://github.com/zloy-pingvin/SimplyFive/actions/runs/44961807805
+Both jobs PASSED with the same universal artifact/hash above. All 12
+precision probes are true, including mu_turn and band. Bad-input,
+real Remesh/UV, extended stress (32000 turns, 37 meshes) and diagnostic
+collection all passed. Real Remesh details/hashes remain unchanged from
+the previous within-architecture baseline (Intel 4992 triangles, ARM 4990).
+No cross-CPU byte-equivalence claim. This validates the tested Blender/OS
+combinations, not a full release matrix or execution on macOS 11.2 itself.
+
+Evidence: sandbox/core-build/44961681397/ and macos-44961807805/.
+The old core libraries were backed up under 44961681397/previous-libraries/.
+The earlier core precision results above used the preceding meshoptimizer
+build. Run 44963437616 repeated these checks with BOTH current libraries
+from the package on Intel and ARM: all six groups pass, including the new
+meshoptimizer guard. Remesh details/hashes match the earlier per-CPU result.
+
+Library replacement: Windows explicitly unloads both libraries when the
+add-on is disabled. On Linux/macOS, restart Blender after updating native
+libraries; live replacement without a restart is not supported or verified.

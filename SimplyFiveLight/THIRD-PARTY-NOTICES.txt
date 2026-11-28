@@ -1,19 +1,21 @@
-simplyFive — сторонние компоненты / Third-party notices
-=========================================================
+SimplyFive - third-party notices
+================================
 
-Аддон simplyFive сам по себе распространяется под лицензией GNU General
-Public License v3.0 or later (см. файл LICENSE в этой же папке).
+The SimplyFive add-on itself is distributed under the GNU General Public
+License v3.0 or later (see the LICENSE file in this folder).
 
-Дополнительно, аддон использует, компилирует из исходников и распространяет
-в виде готовой скомпилированной библиотеки (lodgen_meshopt.dll / .so / .dylib)
-следующий сторонний open-source код:
+The add-on also uses and distributes the following third-party open-source
+code, as a compiled shared library (lodgen_meshopt.dll / .so / .dylib) built
+from the unmodified source. BUILD.txt in the add-on folder gives the source
+commit and the build commands.
 
 ---------------------------------------------------------------------------
 
 meshoptimizer
-Автор: Arseny Kapoulkine
-Репозиторий: https://github.com/zeux/meshoptimizer
-Лицензия: MIT License
+Author:     Arseny Kapoulkine
+Repository: https://github.com/zeux/meshoptimizer
+Version:    v1.3
+License:    MIT License
 
 MIT License
 
@@ -39,7 +41,51 @@ SOFTWARE.
 
 ---------------------------------------------------------------------------
 
-Примечание: MIT License полностью совместима с GPL-3.0-or-later — она
-разрешает использование, изменение и распространение (в том числе внутри
-GPL-проекта) при условии сохранения текста лицензии и указания авторства
-выше. Именно поэтому этот файл нужно распространять вместе с аддоном.
+xatlas - https://github.com/jpcy/xatlas
+Commit:     f700c7790aaa030e794b52ba7791a05c085faf0c
+Used in:    lodgen_core.dll / .so / .dylib (the Remesh tab's unwrap)
+License:    MIT License
+
+MIT License
+
+Copyright (c) 2018-2020 Jonathan Young
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------------
+
+Note: the MIT License is compatible with GPL-3.0-or-later. It permits use,
+modification and distribution, including inside a GPL project, as long as the
+license text and the attribution above are kept. That is why this file ships
+with the add-on.
+
+---------------------------------------------------------------------------
+
+Eigen 3.4.0 - https://eigen.tuxfamily.org
+Source:     https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+            (headers only, unmodified, compiled in)
+Used in:    lodgen_core.dll / .so / .dylib (the Remesh tab's
+            BFF unwrap: a direct sparse solve)
+License:    Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/); the
+            sparse Cholesky (SimplicialLDLT) and AMD ordering used here are
+            under the GNU Lesser General Public License 2.1
+            (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html), both
+            compatible with this add-on's GPL v3. The full source of the
+            files used is at the address above; the license texts are
+            COPYING.MPL2 and COPYING.LGPL in that archive.

@@ -2,7 +2,7 @@ schema_version = "1.0.0"
 
 # Unique, lowercase, underscores only. Do NOT change after first publish.
 id = "simplyfive_light"
-version = "1.4.4"
+version = "1.5.0"
 name = "SimplyFive Light"
 tagline = "One-click LOD meshes via meshoptimizer"
 maintainer = "zloy_pingvin"
@@ -13,16 +13,14 @@ website = "https://zloy-pingvin.github.io/SimplyFive-Light/"
 # Valid Blender add-on tags only.
 tags = ["Mesh", "Modeling", "Pipeline"]
 
-# One archive for every supported version. Verified against 4.2, 4.5.11 LTS,
-# 5.0 and 5.2 LTS: geometry, UVs, materials and colors match bit for bit; 4.2
-# differs only in custom-normal packing, by at most 0.05 degrees.
+# One archive for Blender 4.2 and newer.
 blender_version_min = "4.2.0"
 
 license = [
   "SPDX:GPL-3.0-or-later",
 ]
 
-# Bundled meshoptimizer binaries next to this file:
+# Bundled core and meshoptimizer binaries next to this file:
 #   lodgen_meshopt.dll    - windows-x64
 #   lodgen_meshopt.so     - linux-x64 (ELF x86-64)
 #   lodgen_meshopt.dylib  - macOS universal (x86_64 + arm64)

@@ -1,0 +1,29 @@
+{
+  "version": "1.5.0",
+  "source_lock": "../sources.lock.json",
+  "description": "Hashes of the original shipped binaries; local rebuilds need not be byte-identical.",
+  "lodgen_core": {
+    "source_commit": "2d64165493ec3c2b9691caa27abe2d66f0ac2b55",
+    "build_run": "https://github.com/zloy-pingvin/SimplyFive/actions/runs/44961681397",
+    "abi": {
+      "xatlas": 3,
+      "smart_seams": 1,
+      "bff": 1,
+      "tools": 2
+    }
+  },
+  "lodgen_meshopt": {
+    "source_commit": "9e1f07b159d3cb777f1c67ed31fc11fd117986f4",
+    "workflow_commit": "67d3ea99f13eb87ff7652aa04521fa6d2b6fbd70",
+    "build_run": "https://github.com/zloy-pingvin/SimplyFive/actions/runs/44962536581"
+  },
+  "sha256": {
+    "lodgen_core.dll": "8b7dce6c6175283423644bb43207e78283f418d10b26d00fe20d8cfc4a0ee622",
+    "lodgen_core.dylib": "edb8bb032369c8917040897fbdf9732fbd6c3cb403585bffcbeb7034ccde8096",
+    "lodgen_core.so": "11dab84e44fb80e1a4b92f4630957a5f2ec71ea66ee4d42d0050bc5eeaa09a9d",
+    "lodgen_meshopt.dll": "793b2773538f60c061e4ae7d97b3d59a99a72d0563ed696da2c32b6b19829b51",
+    "lodgen_meshopt.dylib": "8a80a94e95c82111646eb0743f870bef85ec2ebeffe8561ca052b75779e9dbdb",
+    "lodgen_meshopt.so": "9d6bea80d5302c929d83b74210fbdbfc04081958a33021e3fd347c9f74345929",
+    "meshopt_flags.json": "49ab2bd41621a452dca3d743a050767b3cd7fce25ed49d71694f79b5584ca976"
+  }
+}

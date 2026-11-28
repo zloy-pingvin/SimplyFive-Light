@@ -42,7 +42,7 @@ POLL_INTERVAL = 0.5
 POLL_LIMIT = 4 * TIMEOUT + 5.0
 
 _running = False
-_cancelled = False
+_poll = None
 
 _VERSION_RE = re.compile(r'^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?')
 # The landing page's "Current version" row: <span class="ver-now">... <b>v1.3.5</b>
@@ -117,42 +117,52 @@ def _worker(url, page_url, inbox):
 def start(url, callback, page_url=PAGE_URL):
     """Returns False if a check is already in flight. Main thread only: the
     poll timer is registered here, never from the worker."""
-    global _running, _cancelled
+    global _running, _poll
     if _running:
         return False
     _running = True
-    _cancelled = False
     # One queue per check, so a worker that answers after its poll gave up
     # writes into nothing the next check reads.
     inbox = queue.Queue(maxsize=1)
     deadline = time.monotonic() + POLL_LIMIT
 
     def poll():
-        global _running
+        global _running, _poll
+        if _poll is not poll:
+            return None                 # a cancelled worker from an earlier enable
         try:
             data = inbox.get_nowait()
         except queue.Empty:
-            if not _cancelled and time.monotonic() < deadline:
+            if time.monotonic() < deadline:
                 return POLL_INTERVAL
             _running = False
+            _poll = None
             return None
         _running = False
-        if not _cancelled:
-            try:
-                callback(data)
-            except Exception as exc:
-                print(f"[LOD Generator] update check callback failed: {exc}")
+        _poll = None
+        try:
+            callback(data)
+        except Exception as exc:
+            print(f"[LOD Generator] update check callback failed: {exc}")
         return None
 
-    threading.Thread(target=_worker, args=(url, page_url, inbox),
-                     daemon=True).start()
     # persistent, or a file load while the request is out removes it - and
     # _running is cleared nowhere else, so every later check is refused.
-    bpy.app.timers.register(poll, first_interval=POLL_INTERVAL, persistent=True)
+    _poll = poll
+    try:
+        threading.Thread(target=_worker, args=(url, page_url, inbox),
+                         daemon=True).start()
+        bpy.app.timers.register(poll, first_interval=POLL_INTERVAL, persistent=True)
+    except Exception:
+        cancel()
+        raise
     return True
 
 
 def cancel():
-    """Unregister must not leave a callback pointing at a dead class."""
-    global _cancelled
-    _cancelled = True
+    """Drop the main-thread poll; a late worker only owns its abandoned inbox."""
+    global _poll, _running
+    poll, _poll = _poll, None
+    _running = False
+    if poll is not None and bpy.app.timers.is_registered(poll):
+        bpy.app.timers.unregister(poll)
